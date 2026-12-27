@@ -1,0 +1,36 @@
+# Isolated toolchain, caches, and temp files
+.local_env/
+
+# Build outputs and artifacts
+build/
+dist/
+captures/
+data/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Android / Gradle local artifacts
+android-app/.gradle/
+android-app/**/build/
+android-app/local.properties
+android-app/app/src/main/jniLibs/
+android-scrcpy-agent/build/
+
+# Local AI / dev drafts & machine-specific toolchain config
+.agent/
+.cargo/config.toml
+HANDOFF.md
+SPEC.md
+scripts/env.ps1
+scripts/env.bat
+scripts/build_release.ps1
+scripts/build_scrcpy_agent.ps1
+
+# IDE and OS metadata
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+Desktop.ini

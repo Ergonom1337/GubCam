@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="appleBody" cx="38%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#B9DC6E"></stop>
+      <stop offset="45%" stop-color="#84B13A"></stop>
+      <stop offset="85%" stop-color="#567C22"></stop>
+      <stop offset="100%" stop-color="#3A5615"></stop>
+    </radialGradient>
+    <radialGradient id="topDimple" cx="50%" cy="60%" r="60%">
+      <stop offset="0%" stop-color="#3B5B14" stop-opacity="0.85"></stop>
+      <stop offset="100%" stop-color="#84B13A" stop-opacity="0"></stop>
+    </radialGradient>
+    <linearGradient id="muzzleGrad" x1="256" y1="265" x2="256" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E5F1BE"></stop>
+      <stop offset="65%" stop-color="#C7DA8E"></stop>
+      <stop offset="100%" stop-color="#9EBC5A"></stop>
+    </linearGradient>
+    <radialGradient id="lensGlass" cx="36%" cy="34%" r="68%">
+      <stop offset="0%" stop-color="#38BDF8"></stop>
+      <stop offset="42%" stop-color="#1D4ED8"></stop>
+      <stop offset="100%" stop-color="#090F1D"></stop>
+    </radialGradient>
+    <linearGradient id="stemGrad" x1="252" y1="138" x2="296" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5C2D1B"></stop>
+      <stop offset="100%" stop-color="#9A4E31"></stop>
+    </linearGradient>
+    <linearGradient id="bezelGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"></stop>
+      <stop offset="100%" stop-color="#0F172A"></stop>
+    </linearGradient>
+  </defs>
+
+  <path d="M249 162 C252 132, 263 102, 281 82 C285 77, 293 78, 297 83 C300 88, 298 95, 293 100 C277 116, 268 139, 265 162 Z" fill="url(#stemGrad)"></path>
+  <path d="M256 154 C300 124, 384 134, 412 208 C438 278, 404 388, 332 418 C298 432, 274 422, 256 414 C238 422, 214 432, 180 418 C108 388, 74 278, 100 208 C128 134, 212 124, 256 154 Z" fill="url(#appleBody)"></path>
+  <ellipse cx="256" cy="162" rx="76" ry="26" fill="url(#topDimple)"></ellipse>
+  <path d="M138 214 C150 176, 184 156, 212 156 C192 174, 168 200, 158 232 Z" fill="#E8F9C4" opacity="0.38"></path>
+  <circle cx="352" cy="186" r="14" fill="#1E293B" opacity="0.85"></circle>
+  <circle cx="352" cy="186" r="8" fill="#FEF3C7"></circle>
+  <path d="M168 278 C168 248, 200 232, 232 238 C242 240, 249 246, 256 246 C263 246, 270 240, 280 238 C312 232, 344 248, 344 278 C344 304, 332 320, 336 336 C346 372, 314 404, 256 404 C198 404, 166 372, 176 336 C180 320, 168 304, 168 278 Z" fill="url(#muzzleGrad)" opacity="0.92"></path>
+  <path d="M188 386 L180 400 M204 396 L198 411 M224 402 L222 416 M244 405 L244 419 M268 405 L268 419 M288 402 L290 416 M308 396 L314 411 M324 386 L332 400" stroke="#4D6E1C" stroke-width="4" stroke-linecap="round" opacity="0.6"></path>
+  <path d="M148 224 C178 198, 224 198, 256 218 C288 198, 334 198, 364 224" fill="none" stroke="#446218" stroke-width="14" stroke-linecap="round"></path>
+  <g transform="translate(206, 248)">
+    <circle r="38" fill="url(#bezelGrad)"></circle>
+    <circle r="31" fill="#475569" opacity="0.45"></circle>
+    <circle r="27" fill="url(#lensGlass)"></circle>
+    <circle r="12" fill="#070B14"></circle>
+    <circle cx="-10" cy="-10" r="6" fill="#FFFFFF" opacity="0.92"></circle>
+    <circle cx="10" cy="10" r="3" fill="#BAE6FD" opacity="0.72"></circle>
+  </g>
+  <g transform="translate(306, 248)">
+    <circle r="38" fill="url(#bezelGrad)"></circle>
+    <circle r="31" fill="#475569" opacity="0.45"></circle>
+    <circle r="27" fill="url(#lensGlass)"></circle>
+    <circle r="12" fill="#070B14"></circle>
+    <circle cx="-10" cy="-10" r="6" fill="#FFFFFF" opacity="0.92"></circle>
+    <circle cx="10" cy="10" r="3" fill="#BAE6FD" opacity="0.72"></circle>
+  </g>
+  <path d="M226 312 C226 296, 244 294, 256 304 C268 294, 286 296, 286 312 C286 322, 276 328, 266 322 C261 319, 251 319, 246 322 C236 328, 226 322, 226 312 Z" fill="#4B6B1D"></path>
+  <ellipse cx="242" cy="312" rx="7" ry="5" transform="rotate(-18 242 312)" fill="#23340B"></ellipse>
+  <ellipse cx="270" cy="312" rx="7" ry="5" transform="rotate(18 270 312)" fill="#23340B"></ellipse>
+  <path d="M196 356 C222 376, 290 376, 316 356" fill="none" stroke="#3E5815" stroke-width="9" stroke-linecap="round"></path>
+  <path d="M204 358 C226 372, 286 372, 308 358" fill="none" stroke="#F4FADC" stroke-width="3" stroke-linecap="round" opacity="0.75"></path>
+</svg>

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GubCam</string>
+    <string name="accessibility_service_description">Необязательное управление вводом GubCam для трансляции экрана по Wi-Fi без ADB.</string>
+</resources>

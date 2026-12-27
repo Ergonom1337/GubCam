@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GubCam</string>
+    <string name="accessibility_service_description">Optional GubCam input control for Wi-Fi screen mirror mode without ADB.</string>
+</resources>

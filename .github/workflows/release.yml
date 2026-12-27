@@ -1,0 +1,376 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string without leading 'v' (e.g. 0.1.1)"
+        required: true
+        default: "0.1.0-ci"
+        type: string
+      draft:
+        description: "Create release as draft"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android-and-agent:
+    name: Build Android APK & scrcpy Agent
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API_LEVEL: "35"
+      ANDROID_BUILD_TOOLS: "35.0.0"
+      ANDROID_NDK_VERSION: "27.3.13750724"
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW#v}"
+          TAG="v${VERSION}"
+          if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJ="${BASH_REMATCH[1]}"
+            MIN="${BASH_REMATCH[2]}"
+            PAT="${BASH_REMATCH[3]}"
+            CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            if (( CODE < 1 )); then CODE=1; fi
+          else
+            CODE=$(( GITHUB_RUN_NUMBER + 1 ))
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved VERSION=${VERSION}, TAG=${TAG}, VERSION_CODE=${CODE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.cargo/bin" /tmp/cargo-ndk
+          curl -fsSL "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-gnu-v4.1.2.tgz" \
+            | tar -xz -C /tmp/cargo-ndk
+          BIN_PATH="$(find /tmp/cargo-ndk -type f -name cargo-ndk | head -n 1)"
+          if [[ -z "$BIN_PATH" ]]; then
+            echo "cargo-ndk binary not found in archive" >&2
+            find /tmp/cargo-ndk -maxdepth 3 >&2
+            exit 1
+          fi
+          install -m 755 "$BIN_PATH" "$HOME/.cargo/bin/cargo-ndk"
+          rm -rf /tmp/cargo-ndk
+          cargo ndk --version
+
+      - name: Install Android SDK components (API 35, build-tools 35.0.0, NDK)
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "ANDROID_HOME is not set" >&2
+            exit 1
+          fi
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            $(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null || true); do
+            if [[ -x "$cand" ]]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          set -o pipefail
+          "$SDKMANAGER" --install \
+            "platforms;android-${ANDROID_API_LEVEL}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build android-scrcpy-agent (gubcam-agent.jar)
+        shell: bash
+        run: |
+          ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-${ANDROID_API_LEVEL}/android.jar"
+          D8="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/d8"
+          CLASSES_DIR="android-scrcpy-agent/build/classes"
+          OUT_JAR="android-scrcpy-agent/build/gubcam-agent.jar"
+          rm -rf "$CLASSES_DIR"
+          mkdir -p "$CLASSES_DIR" "android-scrcpy-agent/build"
+          mapfile -t JAVA_FILES < <(find android-scrcpy-agent/src -name "*.java" | sort)
+          javac --release 11 -encoding UTF-8 -Xlint:deprecation -cp "$ANDROID_JAR" -d "$CLASSES_DIR" "${JAVA_FILES[@]}"
+          mapfile -t CLASS_FILES < <(find "$CLASSES_DIR" -name "*.class" | sort)
+          "$D8" --min-api 29 --lib "$ANDROID_JAR" --output "$OUT_JAR" "${CLASS_FILES[@]}"
+          ls -lh "$OUT_JAR"
+
+      - name: Build Rust android-core native libraries (arm64-v8a, armeabi-v7a)
+        shell: bash
+        run: |
+          mkdir -p android-app/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o android-app/app/src/main/jniLibs build --release -p android-core
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build Android release APK
+        working-directory: android-app
+        shell: bash
+        run: |
+          gradle :app:assembleRelease --no-daemon \
+            -PappVersionName="${{ steps.meta.outputs.version }}" \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}"
+
+      - name: Align, sign, and verify release APK
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          BT_DIR="$ANDROID_SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}"
+          ZIPALIGN="$BT_DIR/zipalign"
+          APKSIGNER="$BT_DIR/apksigner"
+          UNSIGNED="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="/tmp/gubcam-aligned.apk"
+          KEYSTORE="/tmp/gubcam-release.jks"
+          mkdir -p dist/android
+          OUT_APK="dist/android/GubCam-${VERSION}-release.apk"
+
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+            KS_PASS="$KEYSTORE_PASS"
+            K_ALIAS="$KEY_ALIAS"
+            K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
+            echo "Using repository ANDROID_KEYSTORE_B64 secret for APK signing."
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret is not set; generating ephemeral signing key (will NOT update over existing installs)."
+            KS_PASS="gubcam-ci-ephemeral"
+            K_ALIAS="gubcam"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -alias "$K_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=GubCam CI Build, O=GubCam, C=US"
+          fi
+
+          "$ZIPALIGN" -f -P 16 4 "$UNSIGNED" "$ALIGNED"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:${KS_PASS}" \
+            --ks-key-alias "$K_ALIAS" \
+            --key-pass "pass:${K_PASS}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "$ALIGNED"
+          "$APKSIGNER" verify --verbose "$OUT_APK"
+          rm -f "$KEYSTORE" "$ALIGNED"
+          ls -lh "$OUT_APK"
+
+      - name: Upload scrcpy-agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrcpy-agent
+          path: android-scrcpy-agent/build/gubcam-agent.jar
+          if-no-files-found: error
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: dist/android/GubCam-${{ steps.meta.outputs.version }}-release.apk
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installer & Portable ZIP
+    runs-on: windows-latest
+    needs: build-android-and-agent
+    env:
+      VERSION: ${{ needs.build-android-and-agent.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download scrcpy-agent artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: scrcpy-agent
+          path: dist/windows
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: |
+          cargo test -p core-proto -p core-audio -p windows-vcam -p windows-app
+
+      - name: Build windows-vcam (static CRT) & windows-app
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release -p windows-vcam
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo build --release -p windows-app
+
+      - name: Download official Android platform-tools (adb)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
+          $zip = "$env:RUNNER_TEMP\platform-tools.zip"
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip
+          $extract = "$env:RUNNER_TEMP\pt"
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+            Copy-Item -Force "$extract\platform-tools\$f" "dist\windows\$f"
+          }
+
+      - name: Stage Windows distribution & package portable ZIP
+        shell: pwsh
+        run: |
+          $distWin = "dist\windows"
+          New-Item -ItemType Directory -Force -Path "$distWin\luts", "$distWin\scripts", "dist\installer" | Out-Null
+          Copy-Item -Force "target\release\windows-app.exe" "$distWin\GubCam.exe"
+          Copy-Item -Force "target\release\windows_vcam.dll" "$distWin\windows_vcam.dll"
+          Copy-Item -Force "THIRD_PARTY_LICENSES.txt" "$distWin\THIRD_PARTY_LICENSES.txt"
+          Copy-Item -Force "scripts\install_vcam.ps1" "$distWin\scripts\install_vcam.ps1"
+          Copy-Item -Force "scripts\uninstall_vcam.ps1" "$distWin\scripts\uninstall_vcam.ps1"
+
+          $sampleLut = @'
+          TITLE "GubCam Warm Cinema Sample"
+          LUT_3D_SIZE 2
+          DOMAIN_MIN 0.0 0.0 0.0
+          DOMAIN_MAX 1.0 1.0 1.0
+          0.02 0.03 0.05
+          0.98 0.08 0.05
+          0.05 0.94 0.12
+          1.00 0.96 0.16
+          0.03 0.08 0.90
+          0.96 0.14 0.88
+          0.08 0.96 0.94
+          1.00 0.98 0.92
+          '@
+          Set-Content -Path "$distWin\luts\GubCam_Cinema_Sample.cube" -Value $sampleLut -Encoding ASCII
+
+          $portableName = "GubCam-$env:VERSION-portable-win64"
+          $stageRoot = "$env:RUNNER_TEMP\portable_stage"
+          $stage = Join-Path $stageRoot $portableName
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($item in @("GubCam.exe", "windows_vcam.dll", "gubcam-agent.jar", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "THIRD_PARTY_LICENSES.txt", "luts", "scripts")) {
+            Copy-Item -Recurse -Force (Join-Path $distWin $item) (Join-Path $stage $item)
+          }
+          $portableZip = "dist\$portableName.zip"
+          if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
+          Compress-Archive -Path $stage -DestinationPath $portableZip -CompressionLevel Optimal
+          Get-Item $portableZip | Format-List FullName, Length
+
+      - name: Build NSIS 3 Windows installer
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          & $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$env:VERSION" /V3 "installer\gubcam.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "dist\installer\GubCam-$env:VERSION-Setup.exe" | Format-List FullName, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/installer/GubCam-${{ env.VERSION }}-Setup.exe
+            dist/GubCam-${{ env.VERSION }}-portable-win64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android-and-agent, build-windows]
+    steps:
+      - name: Download Android release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-assets
+
+      - name: Flatten & verify release assets
+        shell: bash
+        run: |
+          find release-assets -mindepth 2 -type f -exec mv -f -t release-assets {} +
+          ls -lh release-assets
+          for pattern in "GubCam-*-Setup.exe" "GubCam-*-portable-win64.zip" "GubCam-*-release.apk"; do
+            if ! compgen -G "release-assets/${pattern}" > /dev/null; then
+              echo "Missing expected release asset: ${pattern}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-android-and-agent.outputs.tag }}
+          name: GubCam ${{ needs.build-android-and-agent.outputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          generate_release_notes: true
+          files: |
+            release-assets/GubCam-*-Setup.exe
+            release-assets/GubCam-*-portable-win64.zip
+            release-assets/GubCam-*-release.apk

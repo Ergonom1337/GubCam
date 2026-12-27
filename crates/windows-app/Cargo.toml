@@ -1,0 +1,25 @@
+[package]
+name = "windows-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+core-proto = { path = "../core-proto" }
+core-audio = { path = "../core-audio" }
+windows-vcam = { path = "../windows-vcam" }
+bytes.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+openh264.workspace = true
+pollster.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+windows.workspace = true
+winit.workspace = true

@@ -1,0 +1,272 @@
+package com.gubcam.app
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.util.Size
+
+data class CameraLensSpec(
+    val cameraId: String,
+    val label: String,
+    val facing: Int, // 0=back, 1=front, 2=external
+    val hasFlash: Boolean,
+    val minZoom: Float,
+    val maxZoom: Float,
+    val resolutions: List<Pair<Int, Int>>,
+    val fpsOptions: List<Int>,
+    val lensType: String = "back", // "back" | "wide" | "tele" | "front" | "ext"
+)
+
+data class DeviceCameraCapabilities(
+    val lenses: List<CameraLensSpec>,
+    val supportsHevc: Boolean,
+) {
+    fun encodeSpec(): String {
+        val sb = StringBuilder()
+        sb.append("CODECS:1")
+        if (supportsHevc) sb.append(",2")
+        sb.append('\n')
+        for (lens in lenses) {
+            val res = lens.resolutions.joinToString(",") { "${it.first}x${it.second}" }
+            val fps = lens.fpsOptions.joinToString(",")
+            val safeLabel = lens.label.replace("|", "/").replace("\n", " ")
+            sb.append("LENS|")
+                .append(lens.cameraId).append('|')
+                .append(safeLabel).append('|')
+                .append(lens.facing).append('|')
+                .append(if (lens.hasFlash) "1" else "0").append('|')
+                .append("%.2f".format(java.util.Locale.US, lens.minZoom)).append('|')
+                .append("%.2f".format(java.util.Locale.US, lens.maxZoom)).append('|')
+                .append(res).append('|')
+                .append(fps).append('\n')
+        }
+        return sb.toString()
+    }
+}
+
+object CameraCapabilitiesHelper {
+    private val CANDIDATE_RES = listOf(
+        640 to 480,
+        1280 to 720,
+        1920 to 1080,
+        2560 to 1440,
+        3840 to 2160,
+    )
+    private val CANDIDATE_FPS = listOf(24, 30, 60)
+
+    fun probe(context: Context): DeviceCameraCapabilities {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val avcCaps = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val seenIds = LinkedHashSet<String>()
+
+        val backEntries = mutableListOf<Triple<String, Float, CameraCharacteristics>>()
+        val frontEntries = mutableListOf<Pair<String, CameraCharacteristics>>()
+        val extEntries = mutableListOf<Pair<String, CameraCharacteristics>>()
+
+        fun registerCandidate(id: String, chars: CameraCharacteristics) {
+            if (!seenIds.add(id)) return
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            if (caps != null && !caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) {
+                return
+            }
+            if (chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) == null) {
+                return
+            }
+            when (chars.get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_BACK -> {
+                    val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                        ?.minOrNull() ?: Float.MAX_VALUE
+                    backEntries.add(Triple(id, focal, chars))
+                }
+                CameraCharacteristics.LENS_FACING_FRONT -> frontEntries.add(id to chars)
+                else -> extEntries.add(id to chars)
+            }
+        }
+
+        val probeIds = LinkedHashSet<String>()
+        probeIds.addAll(manager.cameraIdList)
+        // Probe hidden auxiliary camera IDs (Nothing Phone / Qualcomm / Xiaomi / OnePlus ultra-wide/tele).
+        for (extra in listOf("2", "3", "4", "5")) {
+            probeIds.add(extra)
+        }
+
+        for (id in probeIds) {
+            try {
+                val chars = manager.getCameraCharacteristics(id)
+                registerCandidate(id, chars)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val physIds = try {
+                        chars.physicalCameraIds
+                    } catch (_: Throwable) {
+                        emptySet()
+                    }
+                    for (physId in physIds) {
+                        try {
+                            val physChars = manager.getCameraCharacteristics(physId)
+                            registerCandidate(physId, physChars)
+                        } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // Deduplicate entries with identical (facing, roundedFocalMm) keeping the first (logical/primary).
+        fun dedupBack(list: List<Triple<String, Float, CameraCharacteristics>>): List<Triple<String, Float, CameraCharacteristics>> {
+            val seen = HashSet<Int>()
+            val out = mutableListOf<Triple<String, Float, CameraCharacteristics>>()
+            for (item in list) {
+                val key = (item.second * 10f).toInt()
+                if (item.second == Float.MAX_VALUE || seen.add(key)) {
+                    out.add(item)
+                }
+            }
+            return out
+        }
+        val uniqueBack = dedupBack(backEntries)
+
+        val lenses = mutableListOf<CameraLensSpec>()
+        var hasWidePhysical = false
+
+        if (uniqueBack.isNotEmpty()) {
+            // Identify primary camera ("0" preferred, else first in cameraIdList order) as Main,
+            // and classify all other back cameras relative to mainFocal (NEVER relative to ultra-wide!).
+            val primaryEntry = uniqueBack.firstOrNull { it.first == "0" } ?: uniqueBack.first()
+            val mainFocal = primaryEntry.second
+
+            val classified = uniqueBack.map { (id, focal, chars) ->
+                val (label, lensType, order) = when {
+                    id == primaryEntry.first -> Triple("Main", "back", 0)
+                    focal < mainFocal * 0.80f -> {
+                        hasWidePhysical = true
+                        Triple("Ultra-wide", "wide", 1)
+                    }
+                    focal > mainFocal * 1.45f -> Triple("Telephoto", "tele", 2)
+                    else -> Triple("Main ($id)", "back", 3)
+                }
+                Triple(order, buildLensSpec(id, label, 0, chars, avcCaps, lensType), focal)
+            }.sortedBy { it.first }
+
+            for ((_, spec, _) in classified) {
+                lenses.add(spec)
+                if (spec.cameraId == primaryEntry.first && !hasWidePhysical && spec.minZoom < 0.85f) {
+                    val wideZoom = 0.60f.coerceIn(spec.minZoom, 0.85f)
+                    lenses.add(
+                        spec.copy(
+                            cameraId = "${spec.cameraId}@zoom=${"%.2f".format(java.util.Locale.US, wideZoom)}",
+                            label = "Ultra-wide (${"%.1f".format(java.util.Locale.US, wideZoom)}x)",
+                            lensType = "wide",
+                        ),
+                    )
+                    hasWidePhysical = true
+                }
+            }
+        }
+
+        frontEntries.forEachIndexed { idx, (id, chars) ->
+            val label = if (frontEntries.size == 1) "Front" else "Front (${idx + 1})"
+            lenses.add(buildLensSpec(id, label, 1, chars, avcCaps, "front"))
+        }
+
+        extEntries.forEach { (id, chars) ->
+            lenses.add(buildLensSpec(id, "Camera $id", 2, chars, avcCaps, "ext"))
+        }
+
+        return DeviceCameraCapabilities(
+            lenses = lenses,
+            supportsHevc = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_HEVC) != null,
+        )
+    }
+
+    private fun buildLensSpec(
+        id: String,
+        label: String,
+        facing: Int,
+        chars: CameraCharacteristics,
+        avcCaps: android.media.MediaCodecInfo.VideoCapabilities?,
+        lensType: String,
+    ): CameraLensSpec {
+        val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        var minZoom = 1.0f
+        var maxZoom = 1.0f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val zr = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (zr != null) {
+                minZoom = zr.lower.coerceAtLeast(0.5f)
+                maxZoom = zr.upper.coerceAtLeast(1.0f)
+            }
+        } else {
+            maxZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                .coerceAtLeast(1.0f)
+        }
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val outSizes = try {
+            map?.getOutputSizes(SurfaceTexture::class.java)?.map { it.width to it.height }?.toSet()
+        } catch (_: Throwable) {
+            null
+        }
+        val resolutions = CANDIDATE_RES.filter { (w, h) ->
+            val camOk = outSizes == null || outSizes.contains(w to h) || outSizes.contains(h to w)
+            val encOk = avcCaps == null || try {
+                avcCaps.isSizeSupported(w, h)
+            } catch (_: Throwable) {
+                true
+            }
+            camOk && encOk
+        }.ifEmpty { listOf(640 to 480, 1280 to 720) }
+
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val hsFpsRanges = try {
+            map?.highSpeedVideoFpsRanges
+        } catch (_: Throwable) {
+            null
+        }
+        val hasQuic60VendorTable = try {
+            chars.keys.any { k ->
+                k.name.contains("CustomHFRFpsTable", ignoreCase = true) ||
+                    k.name.contains("VideoConfigurationsTable", ignoreCase = true)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        val fpsOptions = CANDIDATE_FPS.filter { target ->
+            if (fpsRanges == null) {
+                target <= 30
+            } else if (target >= 50) {
+                fpsRanges.any { it.upper >= target && it.lower >= 30 } ||
+                    (hsFpsRanges?.any { it.upper >= target } == true) ||
+                    hasQuic60VendorTable
+            } else {
+                fpsRanges.any { it.upper >= target }
+            }
+        }.ifEmpty { listOf(30) }
+
+        return CameraLensSpec(
+            cameraId = id,
+            label = label,
+            facing = facing,
+            hasFlash = hasFlash,
+            minZoom = minZoom,
+            maxZoom = maxZoom,
+            resolutions = resolutions,
+            fpsOptions = fpsOptions,
+            lensType = lensType,
+        )
+    }
+
+    private fun findEncoderCapabilities(mime: String): android.media.MediaCodecInfo.VideoCapabilities? {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val info = list.codecInfos.firstOrNull { ci ->
+                ci.isEncoder && ci.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            } ?: return null
+            info.getCapabilitiesForType(mime).videoCapabilities
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}

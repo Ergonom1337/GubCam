@@ -1,0 +1,51 @@
+GubCam — Third-Party Software Notices and Licenses
+===================================================
+
+GubCam
+------
+Copyright (c) 2026 GubCam Developers
+Licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+-------------------------------------------------------------------------------
+Bundled / Linked Open-Source Components
+-------------------------------------------------------------------------------
+
+Rust / Windows Host & Shared Core:
+- egui, egui-wgpu, egui-winit (MIT / Apache-2.0) — https://github.com/emilk/egui
+- wgpu (MIT / Apache-2.0) — https://github.com/gfx-rs/wgpu
+- winit (Apache-2.0) — https://github.com/rust-windowing/winit
+- windows, windows-core (MIT / Apache-2.0) — https://github.com/microsoft/windows-rs
+- tokio (MIT) — https://github.com/tokio-rs/tokio
+- bytes (MIT) — https://github.com/tokio-rs/bytes
+- serde, postcard (MIT / Apache-2.0) — https://serde.rs
+- thiserror (MIT / Apache-2.0) — https://github.com/dtolnay/thiserror
+- tracing, tracing-subscriber (MIT) — https://github.com/tokio-rs/tracing
+- pollster (MIT / Apache-2.0) — https://github.com/zesterer/pollster
+- ringbuf (MIT / Apache-2.0) — https://github.com/agerasev/ringbuf
+- openh264 (BSD-2-Clause / Cisco OpenH264 wrapper) — https://github.com/ralfbiedert/openh264-rs
+- nnnoiseless (BSD-3-Clause, pure-Rust RNNoise port) — https://github.com/jneem/nnnoiseless
+- opus-pure (BSD-3-Clause / pure-Rust Opus) — https://crates.io/crates/opus-pure
+- jni (MIT / Apache-2.0) — https://github.com/jni-rs/jni-rs
+- uniffi (MPL-2.0) — https://github.com/mozilla/uniffi-rs
+
+Windows Bundled Tools:
+- Android Debug Bridge (adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll)
+  Apache License 2.0 — Google Android SDK Platform-Tools
+
+Android Client:
+- AndroidX Core / Lifecycle / Activity / Compose / Material 3 / Graphics Shapes
+  Apache License 2.0 — Google Android Open Source Project

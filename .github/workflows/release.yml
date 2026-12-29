@@ -305,6 +305,7 @@ jobs:
           foreach ($item in @("GubCam.exe", "windows_vcam.dll", "gubcam-agent.jar", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "THIRD_PARTY_LICENSES.txt", "luts", "scripts")) {
             Copy-Item -Recurse -Force (Join-Path $distWin $item) (Join-Path $stage $item)
           }
+          Set-Content -Path (Join-Path $stage "portable.flag") -Value "Portable mode marker for GubCam. Keep this file next to GubCam.exe to store settings, logs, and captures in .\data\." -Encoding ASCII
           $portableZip = "dist\$portableName.zip"
           if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
           Compress-Archive -Path $stage -DestinationPath $portableZip -CompressionLevel Optimal

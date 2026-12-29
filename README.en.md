@@ -51,7 +51,7 @@
 - Toggleable on-screen telemetry strip (resolution, FPS, codec, bitrate, latency, battery, and phone temperature).
 - Automatic system language (`Russian` / `English`) and theme detection.
 - End-to-end Wi-Fi traffic encryption (**X25519 + HKDF-SHA256 + ChaCha20-Poly1305**).
-- System tray support and portable mode (`--portable`).
+- System tray support and portable mode (`portable.flag` or `--portable`).
 - Built-in logs under **Settings → Logs & diagnostics** on both Windows and Android (copy and share without ADB).
 
 ---
@@ -63,7 +63,7 @@ Prebuilt releases are available on the [**Releases**](../../releases) page:
 | File | Description |
 |---|---|
 | `GubCam-*-Setup.exe` | Windows 10/11 (x64) installer with component selection and clean uninstaller |
-| `GubCam-*-portable-win64.zip` | Portable Windows archive (launch via `GubCam.exe --portable`) |
+| `GubCam-*-portable-win64.zip` | Portable Windows archive (automatically stores data in `.\data\` via `portable.flag`; `--portable` is also supported) |
 | `GubCam-*-release.apk` | Signed release APK for Android 10+ |
 
 ### System Requirements

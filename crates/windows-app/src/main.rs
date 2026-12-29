@@ -77,9 +77,16 @@ fn resolve_data_dir(portable: bool) -> PathBuf {
     dir
 }
 
+fn has_portable_marker() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("portable.flag").is_file()))
+        .unwrap_or(false)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let portable = args.iter().any(|a| a == "--portable");
+    let portable = args.iter().any(|a| a == "--portable") || has_portable_marker();
     let start_in_tray = args.iter().any(|a| a == "--tray" || a == "--minimized");
     let auto_loopback = args.iter().any(|a| a == "--auto-loopback");
     let auto_clean_feed = args.iter().any(|a| a == "--auto-clean-feed");

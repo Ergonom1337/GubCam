@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, RPC_E_CHANGED_MODE};
-use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Media::MediaFoundation::{
     IMFVirtualCamera, MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
     MFVirtualCameraAccess, MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime,
@@ -140,8 +139,10 @@ impl VirtualCameraSession {
 
                 let name_wide = to_wide_null(&name_owned);
                 let clsid_wide = to_wide_null(VCAM_CLSID_STR);
-                let categories = [KSCATEGORY_VIDEO_CAMERA];
 
+                // Pass NULL/0 so MFCreateVirtualCamera registers all default KS capture categories
+                // (KSCATEGORY_VIDEO_CAMERA, KSCATEGORY_VIDEO, KSCATEGORY_CAPTURE) required for
+                // DirectShow (CLSID_VideoInputDeviceCategory) apps such as Telegram Desktop.
                 let mut raw_camera: *mut core::ffi::c_void = core::ptr::null_mut();
                 let hr = unsafe {
                     mf_create_vcam(
@@ -150,8 +151,8 @@ impl VirtualCameraSession {
                         MFVirtualCameraAccess_CurrentUser,
                         PCWSTR(name_wide.as_ptr()),
                         PCWSTR(clsid_wide.as_ptr()),
-                        categories.as_ptr(),
-                        categories.len() as u32,
+                        core::ptr::null(),
+                        0,
                         &mut raw_camera,
                     )
                 };

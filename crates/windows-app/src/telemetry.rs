@@ -156,8 +156,8 @@ impl ThermalGuard {
                     .max(800)
                     .min(self.target_bitrate_kbps);
                 vec![CameraControlCmd::SetStreamFormat {
-                    width: self.target_width.min(1280),
-                    height: self.target_height.min(720),
+                    width: self.target_width.min(1920),
+                    height: self.target_height.min(1080),
                     fps: self.target_fps.min(30),
                     codec: self.target_codec,
                     bitrate_kbps: bitrate,
@@ -169,9 +169,9 @@ impl ThermalGuard {
                     .min(self.target_bitrate_kbps);
                 vec![
                     CameraControlCmd::SetStreamFormat {
-                        width: self.target_width.min(960),
-                        height: self.target_height.min(540),
-                        fps: self.target_fps.min(24),
+                        width: self.target_width.min(1280),
+                        height: self.target_height.min(720),
+                        fps: self.target_fps.min(30),
                         codec: self.target_codec,
                         bitrate_kbps: bitrate,
                     },
@@ -207,17 +207,26 @@ mod tests {
         assert!(matches!(
             mod_cmds[0],
             CameraControlCmd::SetStreamFormat {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                ..
+            }
+        ));
+
+        // Moderate -> Severe at 44°C (caps to 720p@30 and turns torch off)
+        let sev_cmds = guard.evaluate(44.2, 2).expect("should enter Severe");
+        assert_eq!(guard.level(), ThrottleLevel::Severe);
+        assert_eq!(sev_cmds.len(), 2);
+        assert!(matches!(
+            sev_cmds[0],
+            CameraControlCmd::SetStreamFormat {
                 width: 1280,
                 height: 720,
                 fps: 30,
                 ..
             }
         ));
-
-        // Moderate -> Severe at 44°C (also turns torch off)
-        let sev_cmds = guard.evaluate(44.2, 2).expect("should enter Severe");
-        assert_eq!(guard.level(), ThrottleLevel::Severe);
-        assert_eq!(sev_cmds.len(), 2);
         assert!(matches!(
             sev_cmds[1],
             CameraControlCmd::SetTorch { enabled: false, .. }

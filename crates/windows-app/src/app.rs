@@ -3707,6 +3707,7 @@ impl GubCamApp {
                 mirror_y: self.grade.mirror_y,
                 privacy_shield: self.grade.privacy_shield,
                 freeze_frame: self.grade.freeze_frame,
+                aspect_mode: self.grade.aspect_mode,
                 ..ColorGradeParams::default()
             };
             self.selected_lut_preset = LutPreset::None;

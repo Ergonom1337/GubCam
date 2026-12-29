@@ -1,6 +1,6 @@
 # ARCHITECTURE — Системная архитектура GubCam
 
-Данный документ описывает актуальную архитектуру **GubCam v0.1.0** — высокопроизводительного комбайна (веб-камера, микрофон и зеркалирование экрана Android для Windows) с дизайн-системой **Material 3 Expressive**.
+Данный документ описывает актуальную архитектуру **GubCam v0.1.1** — высокопроизводительного комбайна (веб-камера, микрофон и зеркалирование экрана Android для Windows) с дизайн-системой **Material 3 Expressive**.
 
 ---
 
@@ -60,7 +60,7 @@ flowchart LR
 | `crates/core-proto` | Rust `rlib` | Бинарный протокол (`16 B` заголовок), framing, сообщения рукопожатия, команды камеры, события ввода scrcpy, буфер обмена, телеметрия, расчёт clock-offset. |
 | `crates/core-audio` | Rust `rlib` | Аудио-пайплайн 48 кГц: Opus и PCM (`s16le`), нейросетевое шумоподавление `nnnoiseless` (RNNoise), VAD / Noise Gate с гистерезисом, усиление (`-20..+24 дБ`), soft-knee лимитер, Peak/RMS для VU-метра, lock-free SPSC jitter-буфер. |
 | `crates/windows-vcam` | Rust `cdylib` + `rlib` (`windows_vcam.dll`) | Нативная in-process COM DLL на `windows-rs` для Windows 11 Media Foundation Virtual Camera (`MFCreateVirtualCamera`), загружаемая **динамически** через `LoadLibraryW` / `GetProcAddress` (`mfsensorgroup.dll`), чтобы приложение без падений запускалось на Windows 10. Читает кадры `NV12` из `vcam_ring.shm`, вписывает вертикальное видео (`9:16 → 16:9` pillarbox BT.709) и рисует встроенный standby/privacy кадр. |
-| `crates/windows-app` | Rust `bin` (`GubCam.exe`) | Десктопное приложение Windows (`--portable` и установленный режим): менеджер устройств, автотуннель `adb reverse` / mDNS discovery, аппаратный декодер, GPU-конвейер `wgpu` (DX12, WGSL + `.cube` 3D LUT), UI-слой `m3e_ui`, окно **Clean Feed**, Event-driven WASAPI вывод, запись `.mkv` без перекодирования, снимки `.png`, системный трей, глобальные хоткеи, single-instance mutex и ротация `gubcam.log`. |
+| `crates/windows-app` | Rust `bin` (`GubCam.exe`) | Десктопное приложение Windows (`portable.flag` / `--portable` и установленный режим): менеджер устройств, автотуннель `adb reverse` (с резервными портами / `--port <N>`), mDNS/UDP discovery, Wi-Fi AEAD-шифрование, аппаратный декодер, GPU-конвейер `wgpu` (DX12, WGSL + `.cube` 3D LUT), UI-слой `m3e_ui`, окно **Clean Feed**, Event-driven WASAPI вывод, запись `.mkv` без перекодирования, снимки `.png`, системный трей, глобальные хоткеи, автоостановка встроенного `adb.exe` при выходе, single-instance mutex и ротация `gubcam.log`. |
 | `crates/android-core` | Rust `cdylib` + `rlib` (`libandroid_core.so`) | Нативное ядро Android (`arm64-v8a`, `armeabi-v7a`): JNI Direct `ByteBuffer` fast-path для видео и аудио с минимальным копированием в куче JVM и общими типами `core-proto` / `core-audio`. |
 | `android-app/` | Android APK (Kotlin + Compose) | Клиент на Jetpack Compose (`androidx.compose.material3:1.4.0`, Material 3 Expressive): `Camera2`, `MediaCodec` (4-уровневый fallback для широкой совместимости с OEM HAL), `AudioRecord`, `MediaProjection` + `AudioPlaybackCapture` (Wi-Fi fallback), `AccessibilityService` (Wi-Fi ввод), `ForegroundService` (`camera` / `microphone` / `mediaProjection`), `NsdManager` + UDP discovery, QR-сканер, OLED Blackout и встроенный `GubCamLogger`. |
 | `android-scrcpy-agent/` | Android DEX/JAR (`gubcam-agent.jar`) | Компактный агент без UI, запускаемый через `adb shell app_process` с правами `shell` (`UID 2000`, без root и окон подтверждения): захват экрана через `VirtualDisplay`, системный звук Android 11+, инъекция мыши/тача (`InputManager`), виртуальная **UHID-клавиатура** (`/dev/uhid`) для ввода кириллицы/Unicode без буфера обмена и `Stay Awake`. |
@@ -137,8 +137,11 @@ flowchart TD
     MasterTex --> NV12Pass --> Ring
 ```
 
-- **Совместимость энкодеров Android:** при старте `CameraVideoStreamer` и `ScreenProjectionStreamer` проверяют `FEATURE_LowLatency`, перебирают кандидаты из `MediaCodecList` (аппаратные раньше программных), используют 4-уровневый fallback (`optimal-cbr` → `compat-vbr` → `minimal` → `minimal-aligned`) и при необходимости откатываются с `HEVC` на `AVC`.
-- **Обработка возврата из фона:** `CameraVideoStreamer` сериализует открытие камеры на `cameraHandler` с флагом `cameraOpening` и ретраями для `ERROR_CAMERA_IN_USE` / `ERROR_MAX_CAMERAS_IN_USE`; `TextureView` обновляет `setDefaultBufferSize` только при изменении разрешения и повторно применяет матрицу преобразования после воссоздания поверхности.
+- **Совместимость энкодеров Android:** при старте `CameraVideoStreamer` и `ScreenProjectionStreamer` проверяют `FEATURE_LowLatency`, перебирают кандидаты из `MediaCodecList` (аппаратные раньше программных), используют 4-уровневый fallback (`optimal-cbr` → `compat-vbr` → `minimal` → `minimal-aligned`) и при необходимости откатываются с `HEVC` на `AVC`. Пользовательский выбор FPS ограничен `30 / 60`.
+- **Защита от перегрева (`ThermalGuard`):** при `≥ 41.0 °C` (или Android thermal status `≥ 2`) поток ограничивается до `1080p @ 30 FPS`, при `≥ 44.0 °C` (`≥ 3`) — до `720p @ 30 FPS` с выключением фонарика, с восстановлением исходного профиля (включая `HEVC`) при `≤ 38.5 °C`.
+- **Превью и обработка возврата из фона:** `CameraVideoStreamer` сериализует открытие камеры на `cameraHandler` с флагом `cameraOpening` и ретраями для `ERROR_CAMERA_IN_USE` / `ERROR_MAX_CAMERAS_IN_USE`. Для превью на телефоне `choosePreviewBufferSize()` выбирает поддерживаемый HAL-размер `SurfaceTexture` (`<= 1280×720`) с точным совпадением пропорций, чтобы фронтальные камеры не подменяли 1080p-превью на 4:3.
+- **Соотношение сторон (`aspect_mode`):** GPU-кроп (`Оригинал / 16:9 / 4:3 / 1:1`) применяется к превью, Clean Feed, виртуальной камере и `.png`, не меняя сырую `.mkv`-запись, сохраняется при сбросе цвета и автоматически отключается в режиме `ScreenMirror`.
+- **Запись `.mkv` и снимки `.png`:** файлы создаются атомарно через `create_new` (суффиксы `_1`, `_2`, …), кодек заголовка синхронизируется с реальным `VideoConfig` (при смене кодека на лету запись разделяется на новый файл), 0-байтовые записи удаляются с ошибкой, а видео и системный звук режима «Экран» используют общую монотонную шкалу PTS.
 - **Пул буферов на Windows:** `FramePool` переиспользует выделенные NV12-буферы без новых аллокаций `Vec<u8>` на каждый кадр.
 - **Политика кадров:** для превью, `Clean Feed` и `VCam` действует принцип *latest-frame wins* — минимальная задержка без накопления очереди.
 
@@ -147,7 +150,8 @@ flowchart TD
 COM-сервер `windows_vcam.dll` загружается системной службой **`Windows Camera Frame Server`** (`Session 0`, `LOCAL SERVICE`), тогда как `GubCam.exe` работает в пользовательской сессии (`Session 1`).
 
 - **Межсессионный IPC:** общий файл `vcam_ring.shm` фиксированного размера **`37 328 896` байт** (`4096 B` заголовок + 3 слота `3840×2160 NV12` по `12 441 600 B`). Путь читается из `HKLM\SOFTWARE\GubCam\VCam\RingPath` (в установленном режиме: `%ProgramData%\GubCam\ipc\vcam_ring.shm`). В портативном режиме без регистрации используется локальный файл `data\vcam_ring.shm`.
-- **Динамическая загрузка `MFCreateVirtualCamera`:** экспорт `mfsensorgroup.dll!MFCreateVirtualCamera` ищется в рантайме (`LoadLibraryW` + `GetProcAddress`), поэтому на Windows 10 приложение стартует чисто и отключает тумблер VCam с подсказкой вместо системной ошибки точки входа.
+- **Динамическая загрузка и категории DirectShow:** экспорт `mfsensorgroup.dll!MFCreateVirtualCamera` ищется в рантайме (`LoadLibraryW` + `GetProcAddress`), поэтому на Windows 10 приложение стартует чисто и отключает тумблер VCam с подсказкой. В `MFCreateVirtualCamera` передаются `categories = NULL, categoryCount = 0`, чтобы Windows 11 автоматически регистрировала **все три** стандартные категории (`KSCATEGORY_VIDEO_CAMERA`, `KSCATEGORY_VIDEO`, `KSCATEGORY_CAPTURE`) — это необходимо для видимости камеры не только в Media Foundation (**Discord**), но и в DirectShow (**Telegram Desktop**, **OBS Studio** `win-dshow`).
+- **Установка и удаление в 1 клик:** в Настройках доступны кнопки установки и удаления виртуальной камеры (UAC `runas`); перед удалением `GubCam.exe` освобождает дескриптор `vcam_ring.shm`, а успех проверяется по фактическому снятию `CLSID` (без ложной ошибки `exit code 1`, если файл удерживается `FrameServer`). Стартовое окно предложения установки содержит чекбокс «Не показывать снова».
 - **Совместимость с Discord / Zoom / OBS:** реализован `IMFSampleAllocatorControl`, временные метки берутся через `MFGetSystemTime()`, порядок событий в `Start()` строго соблюдает контракт Media Foundation, а вертикальный поток `9:16` вписывается в ландшафтный `16:9` через билинейный скейлинг с чёрными полями BT.709 (без растягивания).
 - **Заглушка ожидания:** при выключенном видеопотоке (`AudioOnly`, отключение, `Privacy Shield`) или протухшем heartbeat (`> 1500 мс`) `windows_vcam.dll` отдаёт тёмный SDF-кадр ожидания вместо зависшего последнего кадра.
 
@@ -180,5 +184,17 @@ COM-сервер `windows_vcam.dll` загружается системной с
 - **Встроенное логирование без ADB:**
   - Windows: `<data_dir>\gubcam.log` (лимит `4 МиБ`, ротация в `gubcam.prev.log`) + кнопки **«Открыть лог»** и **«Скопировать лог»** в настройках.
   - Android: кольцевой буфер `600` строк + `cacheDir/gubcam_android.log` (`512 КиБ`, ротация в `.prev.log`) + заголовок с устройством и списком энкодеров + кнопки **«Скопировать»** и **«Поделиться»** в настройках.
-- **Портативный режим `--portable`:** хранит `settings.cfg`, логи, `captures/` и локальный `vcam_ring.shm` рядом с `GubCam.exe`, не обращаясь к `%LOCALAPPDATA%` и реестру.
+- **Портативный режим (`portable.flag` или `--portable`):** если рядом с `GubCam.exe` присутствует маркер `portable.flag` (кладётся только в `GubCam-*-portable-win64.zip`) либо передан флаг `--portable`, программа хранит `settings.cfg`, логи, `captures/` и локальный `vcam_ring.shm` в `.\data\`. При выходе из приложения встроенный фоновый `adb.exe` автоматически останавливается (`adb kill-server`), чтобы папку можно было сразу перемещать или удалять.
+- **Сетевой порт:** по умолчанию используется `TCP 51740`; поддерживается CLI-флаг `--port <N>` и автоматический выбор резервного порта (`[48740, 48741, 41740, 0]`), если `51740` зарезервирован Windows/Hyper-V.
 - **Защита от дублей:** Win32 named mutex `Local\GubCam_Host_SingleInstance_v1` предотвращает запуск второй копии `GubCam.exe`.
+
+---
+
+## 6. Релизный CI/CD (`GitHub Actions`)
+
+Сборка релизов автоматизирована в `.github/workflows/release.yml`:
+1. **`build-android-and-agent` (`ubuntu-latest`):** собирает `gubcam-agent.jar` (`javac --release 11` + `d8`), Rust `libandroid_core.so` (`arm64-v8a`, `armeabi-v7a` через `cargo-ndk`), релизный APK и подписывает его ключом из Secrets (`ANDROID_KEYSTORE_B64`).
+2. **`build-windows` (`windows-latest`):** прогоняет `cargo test`, собирает `windows_vcam.dll` с `+crt-static` и `windows-app`, скачивает официальный `platform-tools` (`adb.exe`), упаковывает `GubCam-*-portable-win64.zip` (с `portable.flag`) и собирает установщик `GubCam-*-Setup.exe` через NSIS 3 (`/INPUTCHARSET UTF8`).
+3. **`publish-release` (`ubuntu-latest`):** извлекает раздел `## [X.Y.Z]` из `CHANGELOG.md` (двуязычные заметки RU + EN) и создаёт/обновляет релиз в GitHub. Поддерживаются два режима:
+   - ручной `workflow_dispatch` с `draft=true` (скрытый черновик для предварительной проверки);
+   - пуш тега `v*.*.*` (публичный релиз).

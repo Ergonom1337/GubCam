@@ -4843,6 +4843,118 @@ pub struct VCamInstallModalActions {
     pub dismiss: bool,
 }
 
+/// Draws a high-contrast Material 3 Expressive checkbox with explicit AccessKit semantics.
+fn draw_m3e_checkbox(
+    ui: &mut Ui,
+    scheme: &M3ColorScheme,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let text_w = measure_text_width(ui, label, 13.0);
+    let box_size = 18.0_f32;
+    let gap = 10.0_f32;
+    let total_w = 2.0 + box_size + gap + text_w + 6.0;
+    let total_h = 28.0_f32;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (row, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let toggled = enabled && resp.clicked();
+    if toggled {
+        *checked = !*checked;
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *checked, label));
+
+    let painter = ui.painter();
+    let box_rect = Rect::from_min_size(
+        Pos2::new(row.left() + 2.0, row.center().y - box_size * 0.5),
+        Vec2::splat(box_size),
+    );
+    let box_r = CornerRadius::same(5);
+
+    if enabled && resp.hovered() {
+        let halo_color = if *checked {
+            scheme.primary
+        } else {
+            scheme.on_surface
+        };
+        painter.rect_filled(
+            box_rect.expand(4.0),
+            CornerRadius::same(9),
+            with_alpha(halo_color, 0.10),
+        );
+    }
+
+    if *checked {
+        let fill = if enabled {
+            scheme.primary
+        } else {
+            with_alpha(scheme.primary, 0.45)
+        };
+        let mark_color = if enabled {
+            scheme.on_primary
+        } else {
+            with_alpha(scheme.on_primary, 0.45)
+        };
+        painter.rect_filled(box_rect, box_r, fill);
+        let mark_stroke = Stroke::new(2.0, mark_color);
+        let p1 = Pos2::new(box_rect.left() + 4.2, box_rect.center().y + 0.4);
+        let p2 = Pos2::new(box_rect.left() + 7.6, box_rect.bottom() - 4.5);
+        let p3 = Pos2::new(box_rect.right() - 3.8, box_rect.top() + 4.8);
+        painter.line_segment([p1, p2], mark_stroke);
+        painter.line_segment([p2, p3], mark_stroke);
+    } else {
+        let fill_alpha = if resp.hovered() && enabled {
+            0.90
+        } else {
+            0.45
+        };
+        let border_color = if !enabled {
+            with_alpha(scheme.outline, 0.45)
+        } else if resp.hovered() {
+            scheme.on_surface
+        } else {
+            scheme.outline
+        };
+        painter.rect_filled(
+            box_rect,
+            box_r,
+            with_alpha(scheme.surface_container_highest, fill_alpha),
+        );
+        painter.rect_stroke(
+            box_rect,
+            box_r,
+            Stroke::new(1.75, border_color),
+            StrokeKind::Inside,
+        );
+    }
+
+    let label_color = if !enabled {
+        with_alpha(scheme.on_surface_variant, 0.45)
+    } else if resp.hovered() {
+        scheme.on_surface
+    } else {
+        scheme.on_surface_variant
+    };
+    painter.text(
+        Pos2::new(box_rect.right() + gap, row.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        label_color,
+    );
+
+    toggled
+}
+
 /// Draws a centered Material 3 Expressive modal offering one-click UAC registration
 /// of the Windows Virtual Camera COM DLL when it was skipped during setup.
 pub fn draw_vcam_install_modal(
@@ -4897,14 +5009,12 @@ pub fn draw_vcam_install_modal(
                                 .color(scheme.on_surface_variant),
                         );
                         ui.add_space(14.0);
-                        ui.add_enabled(
+                        draw_m3e_checkbox(
+                            ui,
+                            scheme,
+                            dont_show_again,
+                            s.chk_dont_show_again,
                             !installing,
-                            egui::Checkbox::new(
-                                dont_show_again,
-                                RichText::new(s.chk_dont_show_again)
-                                    .size(12.5)
-                                    .color(scheme.on_surface_variant),
-                            ),
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {

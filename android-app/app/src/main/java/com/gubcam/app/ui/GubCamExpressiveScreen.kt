@@ -1446,20 +1446,22 @@ private fun CalmAudioVuBar(
     val active = isStreaming && !effectiveMuted
     val emphasized = isStreaming
     val rawNorm = if (active) {
-        ((peakDbfs + 56f) / 56f).coerceIn(0f, 1f)
+        val norm = ((peakDbfs + 50f) / 50f).coerceIn(0f, 1f)
+        if (norm < 0.03f) 0f else norm
     } else {
         0f
     }
     val rawPct = (rawNorm * 100f).roundToInt().coerceIn(0, 100)
+    val latestRawPct by rememberUpdatedState(rawPct)
 
     val barAnim = remember { Animatable(0f) }
     LaunchedEffect(rawNorm, active) {
         if (!active) {
-            barAnim.animateTo(0f, animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing))
+            barAnim.animateTo(0f, animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing))
         } else if (rawNorm >= barAnim.value) {
-            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 30, easing = LinearEasing))
+            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 25, easing = LinearEasing))
         } else {
-            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing))
+            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 130, easing = FastOutSlowInEasing))
         }
     }
 
@@ -1482,8 +1484,8 @@ private fun CalmAudioVuBar(
             val nowMs = SystemClock.elapsedRealtime()
             val dtSec = ((nowMs - lastTickMs).coerceAtLeast(1L)) / 1000f
             lastTickMs = nowMs
-            if (nowMs - peakHoldSetMs >= 600L) {
-                val decayed = (peakHold - 0.75f * dtSec).coerceAtLeast(barAnim.value)
+            if (nowMs - peakHoldSetMs >= 450L) {
+                val decayed = (peakHold - 0.95f * dtSec).coerceAtLeast(barAnim.value)
                 peakHold = if (decayed < 0.01f) 0f else decayed
             }
         }
@@ -1492,10 +1494,12 @@ private fun CalmAudioVuBar(
     var displayedPct by remember { mutableIntStateOf(0) }
     var pendingWindowMaxPct by remember { mutableIntStateOf(0) }
     var lastPctUpdateMs by remember { mutableLongStateOf(0L) }
+    var silenceSinceMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(rawPct, active) {
         if (!active) {
             displayedPct = 0
             pendingWindowMaxPct = 0
+            silenceSinceMs = 0L
             lastPctUpdateMs = SystemClock.elapsedRealtime()
             return@LaunchedEffect
         }
@@ -1503,30 +1507,47 @@ private fun CalmAudioVuBar(
         if (rawPct > pendingWindowMaxPct) {
             pendingWindowMaxPct = rawPct
         }
-        val elapsedMs = nowMs - lastPctUpdateMs
-        val isRapidOnset = displayedPct == 0 && rawPct >= 4
-        val isSharpJump = rawPct >= displayedPct + 12
-        val isSilenceDrop = rawPct == 0 && displayedPct > 0 && elapsedMs >= 150L
-        when {
-            isRapidOnset || isSharpJump -> {
-                displayedPct = rawPct
-                pendingWindowMaxPct = rawPct
-                lastPctUpdateMs = nowMs
-            }
-            isSilenceDrop -> {
-                displayedPct = 0
-                pendingWindowMaxPct = 0
-                lastPctUpdateMs = nowMs
-            }
-            elapsedMs >= 180L -> {
-                val winMax = pendingWindowMaxPct
-                displayedPct = if (winMax == 0) {
-                    0
-                } else {
-                    (displayedPct * 0.25f + winMax * 0.75f).roundToInt().coerceIn(0, 100)
+        if (rawPct > 0) {
+            silenceSinceMs = 0L
+        }
+        val isRapidOnset = displayedPct == 0 && rawPct >= 3
+        val isSharpJump = rawPct >= displayedPct + 10
+        if (isRapidOnset || isSharpJump) {
+            displayedPct = rawPct
+            pendingWindowMaxPct = rawPct
+            lastPctUpdateMs = nowMs
+            silenceSinceMs = 0L
+        }
+    }
+    LaunchedEffect(active) {
+        if (!active) {
+            displayedPct = 0
+            pendingWindowMaxPct = 0
+            silenceSinceMs = 0L
+            return@LaunchedEffect
+        }
+        lastPctUpdateMs = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(40L)
+            val nowMs = SystemClock.elapsedRealtime()
+            val current = latestRawPct
+            if (current == 0) {
+                if (silenceSinceMs == 0L) {
+                    silenceSinceMs = nowMs
                 }
-                pendingWindowMaxPct = rawPct
-                lastPctUpdateMs = nowMs
+                if (displayedPct > 0 && nowMs - silenceSinceMs >= 140L) {
+                    displayedPct = 0
+                    pendingWindowMaxPct = 0
+                    lastPctUpdateMs = nowMs
+                }
+            } else {
+                silenceSinceMs = 0L
+                if (nowMs - lastPctUpdateMs >= 160L) {
+                    val winMax = pendingWindowMaxPct
+                    displayedPct = (displayedPct * 0.25f + winMax * 0.75f).roundToInt().coerceIn(0, 100)
+                    pendingWindowMaxPct = current
+                    lastPctUpdateMs = nowMs
+                }
             }
         }
     }

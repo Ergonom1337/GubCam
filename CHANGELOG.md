@@ -10,7 +10,7 @@
   - исправлена видимость в **Telegram Desktop**, **OBS Studio** и других DirectShow-приложениях (регистрация `KSCATEGORY_VIDEO` и `KSCATEGORY_CAPTURE` вместе с `KSCATEGORY_VIDEO_CAMERA`);
   - в **Настройках** добавлены кнопки установки и удаления виртуальной камеры в 1 клик (с корректным освобождением `vcam_ring.shm` и без ложной ошибки `exit code 1`);
   - на стартовом уведомлении установки добавлен контрастный чекбокс **«Не показывать снова»**.
-- **Портативный режим:** в `portable-win64.zip` добавлен маркер `portable.flag` — обычный запуск `GubCam.exe` из распакованной папки автоматически хранит настройки, логи и записи в `.\data\` (флаг `--portable` также поддерживается).
+- **Портативный режим:** в `portable-win64.zip` добавлен маркер `portable.flag` — обычный запуск `GubCam.exe` из распакованной папки автоматически хранит настройки, логи и записи в `.\data\` (флаг `--portable` также поддерживается); при закрытии программы встроенный фоновый `adb.exe` автоматически останавливается (`adb kill-server`), чтобы папку можно было сразу удалить или перенести.
 - **Звук в режиме «Экран»:** исправлена ошибка, из-за которой выключенный микрофон глушил системный звук телефона на Android и Windows; добавлено логирование ошибок `AudioPlaybackCapture`.
 - **Android UI и ввод текста:**
   - индикатор микрофона переведён с дёргающихся `dBFS` на плавную шкалу **`0%–100%`** с быстрой атакой, маркером пика (peak-hold) и гарантированным сбросом в `0%` при тишине;
@@ -37,7 +37,7 @@ Stability, virtual camera compatibility, audio, recording, and UI update for Win
   - fixed visibility in **Telegram Desktop**, **OBS Studio**, and other DirectShow apps by registering default `KSCATEGORY_VIDEO` and `KSCATEGORY_CAPTURE` interfaces alongside `KSCATEGORY_VIDEO_CAMERA`;
   - added one-click **Install / Uninstall Virtual Camera** buttons in **Settings** (cleanly releasing `vcam_ring.shm` with no false `exit code 1` error);
   - added a high-contrast **"Don't show again"** checkbox to the startup install prompt.
-- **Portable Mode:** added a `portable.flag` marker to `portable-win64.zip` so double-clicking `GubCam.exe` automatically stores settings, logs, and captures in `.\data\` (`--portable` remains supported).
+- **Portable Mode:** added a `portable.flag` marker to `portable-win64.zip` so double-clicking `GubCam.exe` automatically stores settings, logs, and captures in `.\data\` (`--portable` remains supported); the bundled `adb.exe` server is now automatically stopped on app exit (`adb kill-server`) so the portable folder can be moved or deleted immediately.
 - **Screen Mode System Audio:** fixed a bug where muting the microphone also silenced phone system audio on Android and Windows; added `AudioPlaybackCapture` error logging.
 - **Android UI & Text Input:**
   - redesigned the microphone level meter from jittery `dBFS` to a fast-reacting **`0%–100%`** bar with peak-hold marker and guaranteed drop to `0%` on silence;

@@ -1971,7 +1971,7 @@ pub fn spawn_network_runtime(
 
                 // Spawn background USB `adb reverse` watcher so tapping Start on the phone
                 // connects over USB immediately without clicking Connect on PC first.
-                tokio::spawn(run_usb_reverse_watcher(listen_port));
+                let usb_watcher = tokio::spawn(run_usb_reverse_watcher(listen_port));
 
                 loop {
                     tokio::select! {
@@ -2079,6 +2079,8 @@ pub fn spawn_network_runtime(
                                     }
                                 }
                                 NetCommand::Shutdown(done_tx) => {
+                                    ADB_SHUTTING_DOWN.store(true, Ordering::Release);
+                                    usb_watcher.abort();
                                     if let Some(tx) = active_ctrl_tx.take() {
                                         let _ = tx.try_send(SessionControlMsg::StopRecording);
                                         let _ = tx.try_send(SessionControlMsg::ScrcpySystem(
@@ -2506,6 +2508,9 @@ pub fn spawn_network_runtime(
     cmd_tx
 }
 
+static BUNDLED_ADB_USED: AtomicBool = AtomicBool::new(false);
+static ADB_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// Resolves the isolated ADB binary path without relying on global system installation.
 pub fn resolve_adb_path() -> PathBuf {
     if let Ok(root) = std::env::var("GUBCAM_ROOT") {
@@ -2523,6 +2528,7 @@ pub fn resolve_adb_path() -> PathBuf {
         if let Some(dir) = exe.parent() {
             let bundled = dir.join("adb.exe");
             if bundled.exists() {
+                BUNDLED_ADB_USED.store(true, Ordering::Release);
                 return bundled;
             }
             let mut cur = dir;
@@ -2545,6 +2551,44 @@ pub fn resolve_adb_path() -> PathBuf {
     }
 
     PathBuf::from("adb")
+}
+
+/// Stops the bundled `adb.exe` background daemon on exit so portable folders can be moved or
+/// deleted immediately without `adb.exe` / `AdbWinApi.dll` remaining locked.
+pub fn stop_bundled_adb_server_if_used() {
+    ADB_SHUTTING_DOWN.store(true, Ordering::Release);
+    if !BUNDLED_ADB_USED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(bundled) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("adb.exe")))
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+
+    let mut cmd = std::process::Command::new(&bundled);
+    cmd.arg("kill-server")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Periodically broadcasts `GUBCAM_DISC_V1|<host>|<port>|<ips>` on UDP 51742 and
@@ -2599,6 +2643,9 @@ async fn run_usb_reverse_watcher(listen_port: u16) {
 
     loop {
         tick.tick().await;
+        if ADB_SHUTTING_DOWN.load(Ordering::Acquire) {
+            break;
+        }
         let prev = reversed_serials.clone();
         if let Ok(updated) = tokio::task::spawn_blocking(move || {
             sync_adb_reverse_for_online_devices(listen_port, prev)
@@ -2614,6 +2661,9 @@ fn sync_adb_reverse_for_online_devices(
     listen_port: u16,
     mut reversed: std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
+    if ADB_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return reversed;
+    }
     use std::collections::HashSet;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

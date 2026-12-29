@@ -4297,6 +4297,7 @@ impl GubCamApp {
         if self.net_tx.blocking_send(NetCommand::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(Duration::from_secs(2));
         }
+        crate::net::stop_bundled_adb_server_if_used();
         self.close_clean_feed();
         self.main_win = None;
         self.renderer = None;

@@ -2,39 +2,80 @@
 
 ## [0.1.1] — 2026-12-29
 
-Исправления стабильности, звука, записи и надёжности по итогам код-ревью и тестирования:
+### 🇷🇺 Русский
 
-- **Звук в режиме «Экран»:** исправлен баг, из-за которого выключенный микрофон глушил системный звук телефона на Android и Windows; добавлено логирование ошибок `AudioPlaybackCapture`.
-- **Виртуальная камера Windows:** в Настройках добавлены кнопки установки и удаления виртуальной камеры (с корректным освобождением `vcam_ring.shm`), а в стартовом уведомлении — галочка «Не показывать снова»; исправлена видимость в Telegram Desktop, OBS Studio и других DirectShow-приложениях (регистрация `KSCATEGORY_VIDEO` и `KSCATEGORY_CAPTURE` по умолчанию).
-- **Портативный режим:** в архив `portable-win64.zip` добавлен маркер `portable.flag` — обычный запуск `GubCam.exe` автоматически хранит настройки, логи и записи в `.\data\` (флаг `--portable` также поддерживается).
-- **Индикатор микрофона (Android):** вместо скачущих `dBFS` реализована шкала `0%–100%` с быстрой атакой, маркером пика (peak-hold), спокойным обновлением цифр и накоплением пиков без потери коротких звуков.
-- **Android UI:** плашка уровня громкости в режиме «Звук» теперь затемняется при отсутствии подключения так же, как в режимах «Камера» и «Экран»; убран вариант `24 FPS` на Android и Windows (оставлены `30 / 60 FPS`).
-- **Ввод текста по Wi-Fi (`AccessibilityService`):** исправлена подстановка текста-подсказки (placeholder) перед вводимыми символами в Telegram, браузерах и кастомных полях ввода.
-- **Запись MKV и снимки:**
-  - синхронизировано переключение кодека записи (`H.264` / `HEVC`) до записи заголовка MKV и автоматическое разделение файла при смене кодека на лету;
-  - пустые (0-байтовые) записи теперь удаляются и показывают понятное уведомление; запись видео заблокирована в режиме «Только звук»;
-  - при выходе из приложения хост дожидается корректной финализации MKV; ошибки `flush_cluster()` больше не игнорируются;
-  - уникальные имена файлов через `create_new` (суффиксы `_1`, `_2`, …) исключают перезапись PNG и MKV в пределах одной секунды;
-  - видео и звук в режиме «Экран» (Wi-Fi `MediaProjection` и USB `scrcpy`) используют единую монотонную шкалу PTS, плюс добавлена защита от расхождения эпох в рекордере.
-- **Надёжность Android:**
-  - добавлен счётчик попыток подключения — отмена во время коннекта больше не перезапускает камеру/микрофон;
-  - при переподключении Wi-Fi автоматически переотправляются настройки аудио/видео и запрашивается ключевой кадр (`sessionGeneration`);
-  - при отказе или ошибке в диалоге `MediaProjection` служба захвата и опрос ввода корректно останавливаются (либо возвращается предыдущий режим);
-  - приём файлов по Wi-Fi проверяет смещение чанков, итоговый размер, пишет во временный `.part`-файл и копирует в `Downloads` вне главного потока (с корректным MIME для `.apk` и сообщением об ошибке при сбое).
-- **Windows-хост и телеметрия:**
-  - `ThermalGuard` теперь учитывает сохранённую настройку при запуске, обновляет целевой профиль и сохраняет кодек `HEVC` после охлаждения;
-  - отправка файлов по Wi-Fi переведена на потоковое чтение чанками вместо загрузки файла целиком в RAM;
-  - входящее TCP-соединение заменяет активную сессию только после успешного завершения рукопожатия (убрано ложное обещание мульти-устройств в README);
-  - добавлен CLI-флаг `--port <N>` и автоматический выбор резервного порта, если `51740` зарезервирован Windows/Hyper-V (с пробросом `adb reverse` с `51740` на фактический порт);
-  - в HUD отображается реальный сетевой `RTT` вместо оценочной задержки.
+Обновление стабильности, виртуальной камеры, звука, записи и интерфейса для Windows и Android.
+
+- **Виртуальная камера Windows 11:**
+  - исправлена видимость в **Telegram Desktop**, **OBS Studio** и других DirectShow-приложениях (регистрация `KSCATEGORY_VIDEO` и `KSCATEGORY_CAPTURE` вместе с `KSCATEGORY_VIDEO_CAMERA`);
+  - в **Настройках** добавлены кнопки установки и удаления виртуальной камеры в 1 клик (с корректным освобождением `vcam_ring.shm` и без ложной ошибки `exit code 1`);
+  - на стартовом уведомлении установки добавлен контрастный чекбокс **«Не показывать снова»**.
+- **Портативный режим:** в `portable-win64.zip` добавлен маркер `portable.flag` — обычный запуск `GubCam.exe` из распакованной папки автоматически хранит настройки, логи и записи в `.\data\` (флаг `--portable` также поддерживается).
+- **Звук в режиме «Экран»:** исправлена ошибка, из-за которой выключенный микрофон глушил системный звук телефона на Android и Windows; добавлено логирование ошибок `AudioPlaybackCapture`.
+- **Android UI и ввод текста:**
+  - индикатор микрофона переведён с дёргающихся `dBFS` на плавную шкалу **`0%–100%`** с быстрой атакой, маркером пика (peak-hold) и гарантированным сбросом в `0%` при тишине;
+  - плашка уровня микрофона в режиме «Звук» теперь затемняется без подключения так же, как в остальных режимах;
+  - убран вариант `24 FPS` на Android и Windows (оставлены `30 / 60 FPS`);
+  - исправлен ввод текста по Wi-Fi (`AccessibilityService`): текст-подсказка (placeholder) больше не подставляется перед вводимыми символами.
+- **Запись `.mkv` и снимки `.png`:**
+  - синхронизировано переключение кодека (`H.264` / `HEVC`) до записи заголовка MKV и автоматическое разделение файла при смене кодека на лету;
+  - пустые записи удаляются с уведомлением; запись видео заблокирована в режиме «Только звук»; при выходе из программы MKV корректно финализируется;
+  - уникальные имена файлов (`_1`, `_2`, …) исключают перезапись PNG и MKV в пределах одной секунды;
+  - синхронизированы метки времени видео и системного звука в режиме «Экран» (Wi-Fi `MediaProjection` и USB `scrcpy`).
+- **Надёжность сети и Android:**
+  - исправлена гонка при отмене подключения и переотправка конфигурации аудио/видео + ключевого кадра после переподключения Wi-Fi;
+  - корректная остановка службы захвата при отказе в диалоге `MediaProjection`;
+  - потоковая отправка файлов по Wi-Fi чанками без загрузки в RAM и проверка целостности при приёме на Android (`.part`, сохранение в `Downloads` вне главного потока);
+  - добавлен CLI-флаг `--port <N>` и автовыбор резервного порта, если `51740` зарезервирован Windows/Hyper-V;
+  - исправлено сохранение кодека `HEVC` и состояния `ThermalGuard`; в HUD отображается реальный сетевой `RTT`; входящие подключения заменяют сессию только после успешного рукопожатия.
+
+### 🇬🇧 English
+
+Stability, virtual camera compatibility, audio, recording, and UI update for Windows and Android.
+
+- **Windows 11 Virtual Camera:**
+  - fixed visibility in **Telegram Desktop**, **OBS Studio**, and other DirectShow apps by registering default `KSCATEGORY_VIDEO` and `KSCATEGORY_CAPTURE` interfaces alongside `KSCATEGORY_VIDEO_CAMERA`;
+  - added one-click **Install / Uninstall Virtual Camera** buttons in **Settings** (cleanly releasing `vcam_ring.shm` with no false `exit code 1` error);
+  - added a high-contrast **"Don't show again"** checkbox to the startup install prompt.
+- **Portable Mode:** added a `portable.flag` marker to `portable-win64.zip` so double-clicking `GubCam.exe` automatically stores settings, logs, and captures in `.\data\` (`--portable` remains supported).
+- **Screen Mode System Audio:** fixed a bug where muting the microphone also silenced phone system audio on Android and Windows; added `AudioPlaybackCapture` error logging.
+- **Android UI & Text Input:**
+  - redesigned the microphone level meter from jittery `dBFS` to a fast-reacting **`0%–100%`** bar with peak-hold marker and guaranteed drop to `0%` on silence;
+  - dimmed the mic meter bar consistently in Audio mode when disconnected;
+  - removed the `24 FPS` camera option across Android and Windows (`30 / 60 FPS` only);
+  - fixed Wi-Fi text input (`AccessibilityService`) prepending placeholder/hint text before typed characters.
+- **`.mkv` Recording & `.png` Screenshots:**
+  - synchronized `HEVC`/`H.264` codec switches before MKV header creation and automatic file split on mid-recording codec change;
+  - empty 0-byte recordings are removed with a clear toast; video recording is blocked in Audio-only mode; graceful MKV finalization on app exit;
+  - unique filenames (`_1`, `_2`, …) prevent overwrites within the same second;
+  - unified monotonic PTS clocks for Screen mode video and system audio (both Wi-Fi and USB).
+- **Network & Android Reliability:**
+  - fixed cancel-during-connect race and automatic audio/video config + keyframe resend after Wi-Fi reconnect;
+  - clean teardown of capture service and input polling when `MediaProjection` permission is denied;
+  - chunked streaming Wi-Fi file send (no full-file RAM buffering) and verified atomic `.part` receive on Android (saved to `Downloads` off the main thread);
+  - added `--port <N>` flag and automatic fallback port selection when `51740` is reserved by Windows/Hyper-V;
+  - preserved `HEVC` profile and initial toggle state in `ThermalGuard`; HUD now reports real network `RTT`; incoming TCP connections only replace the active session after a valid handshake.
 
 ## [0.1.0] — 2026-12-27
 
-Первый релиз **GubCam** для Windows 10/11 и Android 10+.
+### 🇷🇺 Русский
 
-- Режим **Камера + Звук**: H.264/H.265, 480p–4K, 24/30/60 FPS, автобитрейт, выбор объективов, фокус по клику, поворот/зеркало, Privacy Shield, Freeze Frame, 3D LUT и цветокоррекция.
-- Режим **Только звук**: автокодек (PCM 48 кГц по USB / Opus 10 мс по Wi-Fi), шумоподавление RNNoise, Noise Gate / VAD, Gain, лимитер и автопоиск виртуального аудиокабеля (VB-Cable / VAC / VoiceMeeter).
-- Режим **Экран (scrcpy)**: USB ADB (`gubcam-agent.jar`) и Wi-Fi (`MediaProjection` + `AccessibilityService`), ввод с мыши/клавиатуры, передача файлов Drag-and-Drop, вывод системного звука Android 11+ в динамики ПК.
+Первый релиз **GubCam** для Windows 10/11 (x64) и Android 10+.
+
+- **Камера + звук:** H.264/H.265 (HEVC), 480p–4K, 30/60 FPS, автобитрейт, выбор объективов, фокус по клику, поворот/зеркало, Privacy Shield, Freeze Frame, 3D LUT и цветокоррекция.
+- **Только звук:** автокодек (PCM 48 кГц по USB / Opus 10 мс по Wi-Fi), шумоподавление RNNoise, Noise Gate / VAD, Gain, лимитер и автопоиск виртуального аудиокабеля (VB-Cable / VAC / VoiceMeeter).
+- **Экран (scrcpy):** USB ADB (`gubcam-agent.jar`) и Wi-Fi (`MediaProjection` + `AccessibilityService`), ввод с мыши/клавиатуры, передача файлов Drag-and-Drop, вывод системного звука Android 11+ в динамики ПК.
 - **Окно захвата (Clean Feed)** для OBS (WGC) и **Виртуальная камера Windows 11** (`MFCreateVirtualCamera`) с установкой в 1 клик.
 - Шифрование Wi-Fi передачи (**X25519 + HKDF-SHA256 + ChaCha20-Poly1305**) с защитой от подмены и replay-атак.
-- Запись в `.mkv` без перекодирования, скриншоты `.png`, системный трей, портативный режим (`--portable`) и встроенный сбор логов на Windows и Android.
+- Запись в `.mkv` без перекодирования, скриншоты `.png`, системный трей, портативный режим и встроенный сбор логов на Windows и Android.
+
+### 🇬🇧 English
+
+Initial release of **GubCam** for Windows 10/11 (x64) and Android 10+.
+
+- **Camera + Audio:** H.264/H.265 (HEVC), 480p–4K, 30/60 FPS, auto bitrate, lens selector, tap-to-focus, rotation/mirroring, Privacy Shield, Freeze Frame, 3D LUT, and color grading.
+- **Audio Only:** auto codec (48 kHz PCM over USB / 10 ms Opus over Wi-Fi), RNNoise denoising, Noise Gate / VAD, Gain, limiter, and virtual audio cable auto-detection (VB-Cable / VAC / VoiceMeeter).
+- **Screen Mirror (scrcpy):** USB ADB (`gubcam-agent.jar`) and Wi-Fi (`MediaProjection` + `AccessibilityService`), mouse/keyboard input, Drag-and-Drop file transfer, and Android 11+ system audio playback to PC speakers.
+- **Capture Window (Clean Feed)** for OBS (WGC) and **Windows 11 Virtual Camera** (`MFCreateVirtualCamera`) with one-click setup.
+- End-to-end Wi-Fi encryption (**X25519 + HKDF-SHA256 + ChaCha20-Poly1305**) with tamper and replay protection.
+- Zero-reencode `.mkv` recording, `.png` screenshots, system tray, portable mode, and built-in diagnostic logs on Windows and Android.

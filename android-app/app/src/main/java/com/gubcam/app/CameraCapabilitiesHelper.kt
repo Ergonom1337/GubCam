@@ -56,7 +56,7 @@ object CameraCapabilitiesHelper {
         2560 to 1440,
         3840 to 2160,
     )
-    private val CANDIDATE_FPS = listOf(24, 30, 60)
+    private val CANDIDATE_FPS = listOf(30, 60)
 
     fun probe(context: Context): DeviceCameraCapabilities {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager

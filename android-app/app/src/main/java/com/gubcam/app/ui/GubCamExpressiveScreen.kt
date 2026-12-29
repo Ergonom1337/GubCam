@@ -1013,7 +1013,7 @@ private fun QuickCameraFormatBar(
     val lenses = state.cameraCaps?.lenses.orEmpty()
     val activeLens = lenses.firstOrNull { it.cameraId == state.activeCameraId }
     val resolutions = activeLens?.resolutions.orEmpty()
-    val fpsList = activeLens?.fpsOptions.orEmpty()
+    val fpsList = activeLens?.fpsOptions.orEmpty().filter { it >= 30 }
 
     var lensMenu by remember { mutableStateOf(false) }
     var resMenu by remember { mutableStateOf(false) }

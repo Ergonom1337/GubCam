@@ -37,6 +37,7 @@ class GubCamAccessibilityService : AccessibilityService() {
     private var lastScrollGestureAtMs: Long = 0L
     private var downNormX: Float = 0f
     private var downNormY: Float = 0f
+    private var lastInjectedText: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -108,6 +109,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                 }
             }
             1 -> { // Up -> system edge gestures or fast decimated touch/swipe
+                lastInjectedText = ""
                 if (gesturePoints.isEmpty()) return
                 val pts = ArrayList(gesturePoints)
                 gesturePoints.clear()
@@ -218,17 +220,59 @@ class GubCamAccessibilityService : AccessibilityService() {
     }
 
     private fun getEditableText(node: AccessibilityNodeInfo): String {
+        node.refresh()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
             return ""
         }
         val txt = node.text?.toString() ?: return ""
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val hint = node.hintText?.toString()
-            if (!hint.isNullOrEmpty() && txt == hint && node.textSelectionStart <= 0) {
-                return ""
-            }
+        if (txt.isEmpty()) return ""
+
+        // Never treat text we just injected ourselves as a placeholder.
+        if (lastInjectedText.isNotEmpty() && txt == lastInjectedText) {
+            return txt
         }
+
+        val trimmed = txt.trim()
+        val hintCandidates = ArrayList<String>(6)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+            node.parent?.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            node.tooltipText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+        }
+        node.labeledBy?.text?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.text?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
+        }
+        if (hintCandidates.any { it == trimmed }) {
+            return ""
+        }
+
+        // Custom EditTexts (Telegram, Chrome, Compose, Search bars) often expose placeholder text
+        // via node.text while keeping isShowingHintText=false and selection at (0,0) or (-1,-1).
+        if (node.textSelectionStart <= 0 && node.textSelectionEnd <= 0) {
+            return ""
+        }
+
         return txt
+    }
+
+    private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, value: String) {
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                value,
+            )
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, value.length)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, value.length)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        lastInjectedText = value
     }
 
     private fun handleKeyCode(payload: ByteArray) {
@@ -248,13 +292,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
                 val cur = getEditableText(focused)
                 if (cur.isEmpty()) return
-                val args = Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        cur.dropLast(1),
-                    )
-                }
-                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                setNodeTextAndCursor(focused, cur.dropLast(1))
             }
         }
     }
@@ -267,11 +305,7 @@ class GubCamAccessibilityService : AccessibilityService() {
         val text = String(payload, 2, len, Charsets.UTF_8)
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         val existing = getEditableText(focused)
-        val combined = existing + text
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
-        }
-        focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        setNodeTextAndCursor(focused, existing + text)
     }
 
     private fun rotateDeviceOrientation() {

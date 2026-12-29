@@ -1214,13 +1214,19 @@ pub fn draw_bottom_dock(
                                             });
                                     }
 
-                                    if !lens.fps_options.is_empty() {
+                                    let dock_fps_options: Vec<u16> = lens
+                                        .fps_options
+                                        .iter()
+                                        .copied()
+                                        .filter(|&f| f >= 30)
+                                        .collect();
+                                    if !dock_fps_options.is_empty() {
                                         let cur_fps = format!("{video_fps} FPS");
                                         egui::ComboBox::from_id_salt("dock_fps_cb")
                                             .selected_text(cur_fps)
                                             .width(78.0)
                                             .show_ui(ui, |ui| {
-                                                for &f in &lens.fps_options {
+                                                for &f in &dock_fps_options {
                                                     if ui
                                                         .selectable_label(
                                                             f == video_fps,
@@ -3391,9 +3397,15 @@ pub fn draw_settings_drawer(
                                         ]
                                     });
                                 let fps_options: Vec<u16> = active_lens
-                                    .map(|l| l.fps_options.clone())
+                                    .map(|l| {
+                                        l.fps_options
+                                            .iter()
+                                            .copied()
+                                            .filter(|&f| f >= 30)
+                                            .collect::<Vec<_>>()
+                                    })
                                     .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| vec![24, 30, 60]);
+                                    .unwrap_or_else(|| vec![30, 60]);
                                 let bitrate_options: [u32; 6] = [0, 2000, 4000, 6000, 8000, 12000];
                                 let format_br = |b: u32| -> String {
                                     if b == 0 {

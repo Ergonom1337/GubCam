@@ -387,7 +387,7 @@ internal fun SettingsSheet(
                 val lenses = caps?.lenses.orEmpty()
                 val resOptions = activeLens?.resolutions?.ifEmpty { null }
                     ?: listOf(640 to 480, 1280 to 720, 1920 to 1080)
-                val fpsOptions = activeLens?.fpsOptions?.ifEmpty { null } ?: listOf(24, 30, 60)
+                val fpsOptions = activeLens?.fpsOptions?.filter { it >= 30 }?.ifEmpty { null } ?: listOf(30, 60)
                 val brOptions = listOf(0, 2000, 4000, 6000, 8000, 12000)
 
                 if (lenses.isNotEmpty()) {

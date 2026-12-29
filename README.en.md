@@ -22,7 +22,7 @@
 ## Features
 
 ### Camera + Audio
-- Phone camera streaming in **H.264** or **H.265 (HEVC)**, from **480p to 4K**, at **24 / 30 / 60 FPS** (depending on device support).
+- Phone camera streaming in **H.264** or **H.265 (HEVC)**, from **480p to 4K**, at **30 / 60 FPS** (depending on device support).
 - Automatic and manual bitrate control, with synced codec selection between PC and phone.
 - Lens switching (main, front, ultra-wide, telephoto), tap-to-focus on preview, zoom, torch, exposure, and white balance.
 - Rotation `0° / 90° / 180° / 270°`, aspect ratio presets (`Auto / 16:9 / 4:3 / 1:1`), and X/Y mirroring.

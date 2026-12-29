@@ -16,6 +16,7 @@
   - индикатор микрофона переведён с дёргающихся `dBFS` на плавную шкалу **`0%–100%`** с быстрой атакой, маркером пика (peak-hold) и гарантированным сбросом в `0%` при тишине;
   - плашка уровня микрофона в режиме «Звук» теперь затемняется без подключения так же, как в остальных режимах;
   - убран вариант `24 FPS` на Android и Windows (оставлены `30 / 60 FPS`);
+  - исправлено растягивание превью фронтальной камеры на телефоне в 1080p (буфер `SurfaceTexture` подбирается по реальным preview-размерам HAL `<= 1280×720` с сохранением пропорций);
   - исправлен ввод текста по Wi-Fi (`AccessibilityService`): текст-подсказка (placeholder) больше не подставляется перед вводимыми символами.
 - **Запись `.mkv` и снимки `.png`:**
   - синхронизировано переключение кодека (`H.264` / `HEVC`) до записи заголовка MKV и автоматическое разделение файла при смене кодека на лету;
@@ -43,6 +44,7 @@ Stability, virtual camera compatibility, audio, recording, and UI update for Win
   - redesigned the microphone level meter from jittery `dBFS` to a fast-reacting **`0%–100%`** bar with peak-hold marker and guaranteed drop to `0%` on silence;
   - dimmed the mic meter bar consistently in Audio mode when disconnected;
   - removed the `24 FPS` camera option across Android and Windows (`30 / 60 FPS` only);
+  - fixed front-camera phone preview stretching at 1080p by selecting a HAL-supported `SurfaceTexture` preview buffer (`<= 1280×720`) matching the active aspect ratio;
   - fixed Wi-Fi text input (`AccessibilityService`) prepending placeholder/hint text before typed characters.
 - **`.mkv` Recording & `.png` Screenshots:**
   - synchronized `HEVC`/`H.264` codec switches before MKV header creation and automatic file split on mid-recording codec change;

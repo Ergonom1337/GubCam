@@ -129,6 +129,7 @@ import androidx.core.content.ContextCompat
 import com.gubcam.app.AndroidMicSourceOption
 import com.gubcam.app.AudioCodecOption
 import com.gubcam.app.AudioStats
+import com.gubcam.app.CameraCapabilitiesHelper
 import com.gubcam.app.DiscoveredHost
 import com.gubcam.app.GubCamAccessibilityService
 import com.gubcam.app.R
@@ -632,10 +633,13 @@ private fun LiveCameraPreviewCard(
         label = "preview_height",
     )
 
+    val (previewBufW, previewBufH) = remember(activeLens, state.videoWidth, state.videoHeight) {
+        CameraCapabilitiesHelper.choosePreviewBufferSize(activeLens, state.videoWidth, state.videoHeight)
+    }
     val latestTransform by rememberUpdatedState(
         PreviewTransformParams(
-            width = state.videoWidth,
-            height = state.videoHeight,
+            width = previewBufW,
+            height = previewBufH,
             sensorRotDeg = state.sensorRotDeg,
             rotationDeg = state.rotationDeg,
             mirrorX = state.mirrorX,
@@ -804,18 +808,18 @@ private fun LiveCameraPreviewCard(
                     },
                     update = { tv ->
                         if (tv.width > 0 && tv.height > 0) {
-                            val desiredSize = state.videoWidth to state.videoHeight
+                            val desiredSize = previewBufW to previewBufH
                             if (tv.tag != desiredSize) {
                                 tv.tag = desiredSize
-                                tv.surfaceTexture?.setDefaultBufferSize(state.videoWidth, state.videoHeight)
+                                tv.surfaceTexture?.setDefaultBufferSize(previewBufW, previewBufH)
                             }
                             tv.invalidateOutline()
                             applyPreviewTransform(
                                 tv,
                                 tv.width,
                                 tv.height,
-                                state.videoWidth,
-                                state.videoHeight,
+                                previewBufW,
+                                previewBufH,
                                 state.sensorRotDeg,
                                 state.rotationDeg,
                                 state.mirrorX,

@@ -19,6 +19,7 @@ data class CameraLensSpec(
     val resolutions: List<Pair<Int, Int>>,
     val fpsOptions: List<Int>,
     val lensType: String = "back", // "back" | "wide" | "tele" | "front" | "ext"
+    val previewSizes: List<Pair<Int, Int>> = emptyList(),
 )
 
 data class DeviceCameraCapabilities(
@@ -204,11 +205,22 @@ object CameraCapabilitiesHelper {
         }
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val outSizes = try {
-            map?.getOutputSizes(SurfaceTexture::class.java)?.map { it.width to it.height }?.toSet()
+        val surfaceTextureSizes = try {
+            map?.getOutputSizes(SurfaceTexture::class.java)
+                ?.map { it.width to it.height }
+                ?.distinct()
+                .orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val recorderSizes = try {
+            map?.getOutputSizes(android.media.MediaRecorder::class.java)
+                ?.map { it.width to it.height }
+                ?.toSet()
         } catch (_: Throwable) {
             null
         }
+        val outSizes = recorderSizes ?: surfaceTextureSizes.toSet().ifEmpty { null }
         val resolutions = CANDIDATE_RES.filter { (w, h) ->
             val camOk = outSizes == null || outSizes.contains(w to h) || outSizes.contains(h to w)
             val encOk = avcCaps == null || try {
@@ -255,7 +267,47 @@ object CameraCapabilitiesHelper {
             resolutions = resolutions,
             fpsOptions = fpsOptions,
             lensType = lensType,
+            previewSizes = surfaceTextureSizes,
         )
+    }
+
+    /**
+     * Selects a HAL-supported `SurfaceTexture` preview buffer size (capped to <= 1280x720)
+     * matching the active video aspect ratio so front cameras never silently substitute a 4:3
+     * buffer when encoding 1080p/1440p/4K video.
+     */
+    fun choosePreviewBufferSize(lens: CameraLensSpec?, videoW: Int, videoH: Int): Pair<Int, Int> {
+        val safeW = videoW.coerceAtLeast(320)
+        val safeH = videoH.coerceAtLeast(240)
+        val targetAspect = safeW.toFloat() / safeH.toFloat()
+        val candidates = lens?.previewSizes
+            ?.filter { (w, h) -> w >= h && w >= 320 && h >= 240 }
+            .orEmpty()
+        if (candidates.isEmpty()) {
+            return if (safeW > 1280 || safeH > 720) {
+                val scale = minOf(1280f / safeW, 720f / safeH)
+                val pw = ((safeW * scale).toInt() / 2) * 2
+                val ph = ((safeH * scale).toInt() / 2) * 2
+                pw.coerceAtLeast(320) to ph.coerceAtLeast(240)
+            } else {
+                safeW to safeH
+            }
+        }
+        val sameAspect = candidates.filter { (w, h) ->
+            kotlin.math.abs((w.toFloat() / h.toFloat()) - targetAspect) <= 0.03f
+        }
+        val cappedMatch = sameAspect
+            .filter { (w, h) -> w <= 1280 && h <= 720 }
+            .maxByOrNull { (w, h) -> w.toLong() * h.toLong() }
+        if (cappedMatch != null) return cappedMatch
+
+        val smallestMatch = sameAspect.minByOrNull { (w, h) -> w.toLong() * h.toLong() }
+        if (smallestMatch != null) return smallestMatch
+
+        val pool = candidates.filter { (w, h) -> w <= 1280 && h <= 720 }.ifEmpty { candidates }
+        return pool.minByOrNull { (w, h) ->
+            kotlin.math.abs((w.toFloat() / h.toFloat()) - targetAspect)
+        } ?: (safeW to safeH)
     }
 
     private fun findEncoderCapabilities(mime: String): android.media.MediaCodecInfo.VideoCapabilities? {

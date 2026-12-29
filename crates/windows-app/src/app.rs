@@ -1301,6 +1301,8 @@ impl GubCamApp {
             self.grade.mirror_x = false;
             self.grade.mirror_y = false;
             self.apply_grade_and_rerender();
+        } else if prev_mode == OperatingMode::ScreenMirror {
+            self.apply_grade_and_rerender();
         }
 
         let scrcpy_hevc =
@@ -1502,9 +1504,18 @@ impl GubCamApp {
         }
     }
 
+    fn effective_grade(&self) -> ColorGradeParams {
+        let mut g = self.grade;
+        if self.operating_mode == OperatingMode::ScreenMirror {
+            g.aspect_mode = 0;
+        }
+        g
+    }
+
     fn apply_grade_and_rerender(&mut self) {
+        let effective = self.effective_grade();
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_color_grade(self.grade);
+            renderer.set_color_grade(effective);
             let recreated = renderer.rerender_master();
             if recreated {
                 if let Some(main) = &mut self.main_win {
@@ -4470,6 +4481,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     self.m3e.on_mode_changed(mode);
                 }
                 self.dsp_state.set_audio_only(mode == OperatingMode::AudioOnly);
+                if prev != mode {
+                    if mode == OperatingMode::ScreenMirror {
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_sensor_rotation_steps(0);
+                            renderer.set_front_camera(false);
+                        }
+                    }
+                    self.apply_grade_and_rerender();
+                }
                 if mode == OperatingMode::AudioOnly {
                     self.vcam.set_video_source_active(false);
                     self.frame_slot.discard();

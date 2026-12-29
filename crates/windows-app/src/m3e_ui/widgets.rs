@@ -2401,7 +2401,9 @@ fn draw_drawer_section_card(
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let w = ui.available_width();
+            ui.set_min_width(w);
+            ui.set_max_width(w);
             ui.label(
                 RichText::new(title)
                     .size(13.5)
@@ -2649,6 +2651,7 @@ pub fn draw_settings_drawer(
                 .show(ui, |ui| {
                     ui.set_min_size(Vec2::new(inner_w, (window_rect.height() - 36.0).max(200.0)));
                     ui.set_max_size(Vec2::new(inner_w, (window_rect.height() - 36.0).max(200.0)));
+                    ui.set_width(inner_w);
 
                     // Drawer Header
                     ui.horizontal(|ui| {
@@ -2678,8 +2681,12 @@ pub fn draw_settings_drawer(
 
                     egui::ScrollArea::vertical()
                         .id_salt("gubcam_settings_scroll")
+                        .max_width(inner_w)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let content_w = (inner_w - 14.0).max(220.0);
+                            ui.set_min_width(content_w);
+                            ui.set_max_width(content_w);
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
 
                             // ── 1. Интерфейс ──
@@ -2781,6 +2788,7 @@ pub fn draw_settings_drawer(
                                 );
                                 let rec_r = ComboBox::from_id_salt("drawer_rec_codec_combo")
                                     .width(ui.available_width().max(180.0))
+                                    .truncate()
                                     .selected_text(rec_codec_lbl)
                                     .show_ui(ui, |ui| {
                                         let same_sel = input.recording_codec.is_none();
@@ -3254,9 +3262,10 @@ pub fn draw_settings_drawer(
                                 let mut d_ep_changed = false;
                                 ui.horizontal(|ui| {
                                     let btn_w = 88.0_f32;
-                                    let cb_w = (ui.available_width() - btn_w - 6.0).max(120.0);
+                                    let cb_w = (ui.available_width() - btn_w - 8.0).max(120.0);
                                     ComboBox::from_id_salt("drawer_audio_endpoint_combo")
                                         .width(cb_w)
+                                        .truncate()
                                         .selected_text(ep_label)
                                         .show_ui(ui, |ui| {
                                             if ui
@@ -3343,6 +3352,7 @@ pub fn draw_settings_drawer(
                                         .unwrap_or(s.lens_back);
                                     ComboBox::from_id_salt("drawer_lens_combo")
                                         .width(ui.available_width().max(180.0))
+                                        .truncate()
                                         .selected_text(active_lbl)
                                         .show_ui(ui, |ui| {
                                             for lens in &caps.lenses {
@@ -3366,6 +3376,7 @@ pub fn draw_settings_drawer(
                                         .unwrap_or(s.lens_back);
                                     ComboBox::from_id_salt("drawer_lens_combo_fb")
                                         .width(ui.available_width().max(180.0))
+                                        .truncate()
                                         .selected_text(active_lbl)
                                         .show_ui(ui, |ui| {
                                             for (idx, lbl) in fallback_lenses {
@@ -3522,6 +3533,7 @@ pub fn draw_settings_drawer(
                                 );
                                 let codec_r = ComboBox::from_id_salt("drawer_codec_combo")
                                     .width(ui.available_width().max(180.0))
+                                    .truncate()
                                     .selected_text(codec_lbl)
                                     .show_ui(ui, |ui| {
                                         let h264_sel = input.video_codec != VideoCodec::Hevc;
@@ -3804,6 +3816,7 @@ pub fn draw_settings_drawer(
                                 };
                                 let lut_combo_r = ComboBox::from_id_salt("drawer_lut_combo")
                                     .width(ui.available_width().max(180.0))
+                                    .truncate()
                                     .selected_text(selected_lut_label)
                                     .show_ui(ui, |ui| {
                                         for preset in LutPreset::ALL {

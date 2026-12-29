@@ -108,18 +108,26 @@ if (Test-Path -Path $InstallerKey) {
 
 # Remove HKLM:\SOFTWARE\GubCam if empty
 if (Test-Path -Path $RootRegKey) {
-    $childKeys = @(Get-ChildItem -Path $RootRegKey -ErrorAction SilentlyContinue)
-    $rootItem = Get-Item -Path $RootRegKey
-    if ($childKeys.Count -eq 0 -and $rootItem.ValueCount -eq 0) {
-        Write-Host "Removing empty registry key: $RootRegKey" -ForegroundColor Cyan
-        Remove-Item -Path $RootRegKey -Force
+    try {
+        $childKeys = @(Get-ChildItem -Path $RootRegKey -ErrorAction SilentlyContinue)
+        $rootItem = Get-Item -Path $RootRegKey -ErrorAction Stop
+        if ($childKeys.Count -eq 0 -and $rootItem.ValueCount -eq 0) {
+            Write-Host "Removing empty registry key: $RootRegKey" -ForegroundColor Cyan
+            Remove-Item -Path $RootRegKey -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Host "[WARN] Could not prune ${RootRegKey}: $_" -ForegroundColor Yellow
     }
 }
 
-# Remove shared-memory ring file (non-fatal if another app still holds it open)
+# Remove shared-memory ring file (non-fatal if another app or FrameServer still holds it open)
 if (-not [string]::IsNullOrWhiteSpace($ringPath) -and (Test-Path -Path $ringPath -PathType Leaf)) {
     Write-Host "Removing shared-memory ring file: $ringPath" -ForegroundColor Cyan
-    Remove-Item -Path $ringPath -Force -ErrorAction SilentlyContinue
+    try {
+        Remove-Item -Path $ringPath -Force -ErrorAction Stop
+    } catch {
+        Write-Host "[WARN] Could not remove ${ringPath} (still in use): $_" -ForegroundColor Yellow
+    }
 }
 
 # Verify zero leftover registry keys
@@ -132,3 +140,4 @@ if ($leftoverClsid -or $leftoverSubkey) {
 
 Write-Host ""
 Write-Host "[OK] GubCam Virtual Camera unregistered and cleaned up successfully (zero leftover registry keys)." -ForegroundColor Green
+exit 0

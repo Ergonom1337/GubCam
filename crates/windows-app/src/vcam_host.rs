@@ -593,8 +593,9 @@ fn run_vcam_uninstaller_elevated() -> crate::net::VCamInstallOutcome {
              if (Test-Path \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\") {{ Remove-Item \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\" -Recurse -Force }}; \
              if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\VCam') {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Recurse -Force }}; \
              if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\Installer') {{ New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\Installer' -Name 'VCamInstalled' -Value 0 -PropertyType DWord -Force | Out-Null }}; \
-             if ((Test-Path 'HKLM:\\SOFTWARE\\GubCam') -and @(Get-ChildItem 'HKLM:\\SOFTWARE\\GubCam' -ErrorAction SilentlyContinue).Count -eq 0 -and (Get-Item 'HKLM:\\SOFTWARE\\GubCam').ValueCount -eq 0) {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam' -Force }}; \
-             if (-not [string]::IsNullOrWhiteSpace($ring) -and (Test-Path $ring -PathType Leaf)) {{ Remove-Item $ring -Force -ErrorAction SilentlyContinue }}"
+             if ((Test-Path 'HKLM:\\SOFTWARE\\GubCam') -and @(Get-ChildItem 'HKLM:\\SOFTWARE\\GubCam' -ErrorAction SilentlyContinue).Count -eq 0 -and (Get-Item 'HKLM:\\SOFTWARE\\GubCam').ValueCount -eq 0) {{ try {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam' -Force -ErrorAction Stop }} catch {{}} }}; \
+             if (-not [string]::IsNullOrWhiteSpace($ring) -and (Test-Path $ring -PathType Leaf)) {{ try {{ Remove-Item $ring -Force -ErrorAction Stop }} catch {{}} }}; \
+             exit 0"
         );
         format!("-NoProfile -ExecutionPolicy Bypass -Command \"{inline}\"")
     };
@@ -636,7 +637,13 @@ fn run_vcam_uninstaller_elevated() -> crate::net::VCamInstallOutcome {
         let _ = CloseHandle(sei.hProcess);
     }
 
-    if exit_code == 0 && !VirtualCameraSession::is_clsid_registered() {
+    if !VirtualCameraSession::is_clsid_registered() {
+        if exit_code != 0 {
+            tracing::warn!(
+                exit_code,
+                "VCam uninstaller returned non-zero exit code after removing CLSID (likely locked vcam_ring.shm)"
+            );
+        }
         VCamInstallOutcome::Success
     } else {
         VCamInstallOutcome::Failed(format!("exit code {exit_code}"))

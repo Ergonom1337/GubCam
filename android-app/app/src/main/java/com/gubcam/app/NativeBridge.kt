@@ -50,6 +50,9 @@ object NativeBridge {
     external fun isConnected(): Boolean
 
     @JvmStatic
+    external fun sessionGeneration(): Long
+
+    @JvmStatic
     external fun sendAudioConfig(
         useOpus: Boolean,
         channels: Int,
@@ -64,6 +67,14 @@ object NativeBridge {
         len: Int,
         ptsUs: Long,
         muted: Boolean,
+    ): Boolean
+
+    @JvmStatic
+    external fun sendSystemAudioPcmDirect(
+        buffer: ByteBuffer,
+        offset: Int,
+        len: Int,
+        ptsUs: Long,
     ): Boolean
 
     @JvmStatic

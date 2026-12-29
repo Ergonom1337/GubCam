@@ -279,8 +279,13 @@ fn format_camera_control_cmd(cmd: CameraControlCmd) -> Option<String> {
 struct ActiveFileRx {
     transfer_id: u32,
     kind: u8,
-    path: PathBuf,
-    file: std::fs::File,
+    expected_size: u64,
+    received_bytes: u64,
+    write_failed: bool,
+    filename: String,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    file: Option<std::fs::File>,
 }
 
 #[derive(Clone)]
@@ -541,6 +546,11 @@ impl CoreSession {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Monotonically incremented on every connect / listen / disconnect cycle.
+    pub fn session_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Atomically reads and clears any pending keyframe request from the host.
@@ -1086,6 +1096,26 @@ impl CoreSession {
         pts_us: u64,
         muted: bool,
     ) -> Result<(), SessionError> {
+        self.send_audio_pcm_inner(pcm_bytes_le, pts_us, true, muted)
+    }
+
+    /// Transmits Screen Mirror internal system audio PCM on Channel 3 without applying
+    /// microphone mute (`self.muted` / `self.remote_muted`) and without altering mic VU peak.
+    pub fn send_system_audio_pcm_s16(
+        &self,
+        pcm_bytes_le: &[u8],
+        pts_us: u64,
+    ) -> Result<(), SessionError> {
+        self.send_audio_pcm_inner(pcm_bytes_le, pts_us, false, false)
+    }
+
+    fn send_audio_pcm_inner(
+        &self,
+        pcm_bytes_le: &[u8],
+        pts_us: u64,
+        apply_mic_mute: bool,
+        explicit_muted: bool,
+    ) -> Result<(), SessionError> {
         if !self.is_connected() {
             return Err(SessionError::NotConnected);
         }
@@ -1095,8 +1125,10 @@ impl CoreSession {
             return Err(SessionError::InvalidAudioConfig("empty PCM frame".into()));
         }
 
-        let effective_muted =
-            muted || self.muted.load(Ordering::Acquire) || self.remote_muted.load(Ordering::Acquire);
+        let effective_muted = apply_mic_mute
+            && (explicit_muted
+                || self.muted.load(Ordering::Acquire)
+                || self.remote_muted.load(Ordering::Acquire));
 
         let (encoded, wire_peak_dbfs_x100, audio_flags) = {
             let mut enc_guard = self
@@ -1116,8 +1148,10 @@ impl CoreSession {
             }
 
             let raw_peak = compute_pcm_peak_dbfs_x100(&state.pcm_scratch);
-            self.last_mic_peak_dbfs_x100
-                .store(i32::from(raw_peak), Ordering::Release);
+            if apply_mic_mute {
+                self.last_mic_peak_dbfs_x100
+                    .store(i32::from(raw_peak), Ordering::Release);
+            }
 
             if effective_muted {
                 if state.silence_scratch.len() != sample_count {
@@ -1481,11 +1515,24 @@ fn install_stream_shared(
                         }
                         (ChannelId::ClipboardFile, MSG_FILE_START) => {
                             if let Ok(start) = FileStartPayload::decode(&frame.payload) {
-                                let safe_name = start
+                                if let Some(mut stale) = active_file.take() {
+                                    drop(stale.file.take());
+                                    let _ = std::fs::remove_file(&stale.tmp_path);
+                                }
+                                let raw_name = start
                                     .filename
                                     .rsplit(['/', '\\'])
                                     .next()
-                                    .unwrap_or("gubcam_file.bin");
+                                    .unwrap_or("")
+                                    .trim();
+                                let safe_name = if raw_name.is_empty()
+                                    || raw_name == "."
+                                    || raw_name == ".."
+                                {
+                                    "gubcam_file.bin"
+                                } else {
+                                    raw_name
+                                };
                                 let base_dir = bg
                                     .download_dir
                                     .lock()
@@ -1493,39 +1540,81 @@ fn install_stream_shared(
                                     .and_then(|g| g.clone())
                                     .unwrap_or_else(std::env::temp_dir);
                                 let _ = std::fs::create_dir_all(&base_dir);
-                                let dest_path = base_dir.join(safe_name);
-                                if let Ok(file) = std::fs::File::create(&dest_path) {
-                                    active_file = Some(ActiveFileRx {
-                                        transfer_id: start.transfer_id,
-                                        kind: start.kind as u8,
-                                        path: dest_path,
-                                        file,
-                                    });
+                                let final_path = base_dir.join(safe_name);
+                                let tmp_path = base_dir.join(format!(
+                                    "{safe_name}.{}.part",
+                                    start.transfer_id
+                                ));
+                                match std::fs::File::create(&tmp_path) {
+                                    Ok(file) => {
+                                        active_file = Some(ActiveFileRx {
+                                            transfer_id: start.transfer_id,
+                                            kind: start.kind as u8,
+                                            expected_size: start.total_size,
+                                            received_bytes: 0,
+                                            write_failed: false,
+                                            filename: safe_name.to_string(),
+                                            tmp_path,
+                                            final_path,
+                                            file: Some(file),
+                                        });
+                                    }
+                                    Err(_) => {
+                                        if let Ok(mut q) = bg.completed_files.lock() {
+                                            q.push_back((0u8, safe_name.to_string()));
+                                        }
+                                    }
                                 }
                             }
                         }
                         (ChannelId::ClipboardFile, MSG_FILE_CHUNK) => {
                             if let Ok(chunk) = FileChunkPayload::decode(&frame.payload) {
                                 if let Some(ref mut rx) = active_file {
-                                    if rx.transfer_id == chunk.transfer_id {
-                                        let _ = rx.file.write_all(&chunk.data);
+                                    if rx.transfer_id == chunk.transfer_id && !rx.write_failed {
+                                        if chunk.offset != rx.received_bytes {
+                                            rx.write_failed = true;
+                                        } else if let Some(file) = rx.file.as_mut() {
+                                            if file.write_all(&chunk.data).is_err() {
+                                                rx.write_failed = true;
+                                            } else {
+                                                rx.received_bytes = rx
+                                                    .received_bytes
+                                                    .saturating_add(chunk.data.len() as u64);
+                                            }
+                                        } else {
+                                            rx.write_failed = true;
+                                        }
                                     }
                                 }
                             }
                         }
                         (ChannelId::ClipboardFile, MSG_FILE_FINISH) => {
                             if let Ok(fin) = FileFinishPayload::decode(&frame.payload) {
-                                if let Some(rx) = active_file.take() {
-                                    if rx.transfer_id == fin.transfer_id && fin.ok {
-                                        let _ = rx.file.sync_all();
+                                if let Some(mut rx) = active_file.take() {
+                                    let file_opt = rx.file.take();
+                                    let sync_ok = file_opt
+                                        .as_ref()
+                                        .is_some_and(|f| f.sync_all().is_ok());
+                                    drop(file_opt);
+                                    let complete_ok = rx.transfer_id == fin.transfer_id
+                                        && fin.ok
+                                        && !rx.write_failed
+                                        && rx.received_bytes == rx.expected_size
+                                        && sync_ok;
+                                    if complete_ok
+                                        && std::fs::rename(&rx.tmp_path, &rx.final_path).is_ok()
+                                    {
                                         if let Ok(mut q) = bg.completed_files.lock() {
                                             q.push_back((
                                                 rx.kind,
-                                                rx.path.to_string_lossy().into_owned(),
+                                                rx.final_path.to_string_lossy().into_owned(),
                                             ));
                                         }
                                     } else {
-                                        let _ = std::fs::remove_file(&rx.path);
+                                        let _ = std::fs::remove_file(&rx.tmp_path);
+                                        if let Ok(mut q) = bg.completed_files.lock() {
+                                            q.push_back((0u8, rx.filename));
+                                        }
                                     }
                                 }
                             }
@@ -1646,6 +1735,11 @@ fn install_stream_shared(
                         break;
                     }
                 }
+            }
+
+            if let Some(mut stale) = active_file.take() {
+                drop(stale.file.take());
+                let _ = std::fs::remove_file(&stale.tmp_path);
             }
 
             if bg.generation.load(Ordering::Acquire) == gen {
@@ -2475,5 +2569,211 @@ mod tests {
 
         session.disconnect();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn system_audio_ignores_mic_mute_and_recovers_after_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            // Session 1: verify system audio is NOT muted despite remote mic mute.
+            let (mut sock1, _) = listener.accept().expect("accept 1");
+            let (_ch1, mut tx1, mut rx1) =
+                mock_server_handshake(&mut sock1, "host-uuid-1", "Test Host");
+            write_enc(
+                &mut sock1,
+                &mut tx1,
+                &Frame::from_postcard(
+                    ChannelId::Control,
+                    FrameFlags::NONE,
+                    MSG_AUDIO_CONTROL_CMD,
+                    0,
+                    1,
+                    &AudioControlCmd::SetMuted { muted: true },
+                )
+                .unwrap(),
+            );
+            sock1.flush().unwrap();
+
+            let cfg1 = read_enc(&mut sock1, &mut rx1);
+            assert_eq!(cfg1.header.msg_type, MSG_AUDIO_CONFIG);
+            let af1 = read_enc(&mut sock1, &mut rx1);
+            assert_eq!(af1.header.msg_type, MSG_AUDIO_FRAME);
+            let payload1 =
+                core_proto::AudioFramePayload::decode(&af1.payload).expect("decode audio 1");
+            assert_eq!(
+                payload1.audio_flags & AUDIO_FLAG_MUTED,
+                0,
+                "system audio must not be muted by mic mute"
+            );
+            drop(sock1);
+
+            // Session 2: reconnect and verify audio config + system audio work again.
+            let (mut sock2, _) = listener.accept().expect("accept 2");
+            let (_ch2, _tx2, mut rx2) =
+                mock_server_handshake(&mut sock2, "host-uuid-2", "Test Host");
+            let cfg2 = read_enc(&mut sock2, &mut rx2);
+            assert_eq!(cfg2.header.msg_type, MSG_AUDIO_CONFIG);
+            let af2 = read_enc(&mut sock2, &mut rx2);
+            assert_eq!(af2.header.msg_type, MSG_AUDIO_FRAME);
+            let payload2 =
+                core_proto::AudioFramePayload::decode(&af2.payload).expect("decode audio 2");
+            assert_eq!(payload2.audio_flags & AUDIO_FLAG_MUTED, 0);
+        });
+
+        let session = CoreSession::new();
+        let gen0 = session.session_generation();
+        session
+            .connect_wifi("127.0.0.1", port, "SysAudioPhone")
+            .expect("connect 1");
+        let gen1 = session.session_generation();
+        assert!(gen1 > gen0);
+
+        for _ in 0..40 {
+            if session.is_remote_muted() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.is_remote_muted());
+
+        session
+            .send_audio_config(false, 1, 480, 0)
+            .expect("cfg 1");
+        let pcm = vec![0x12u8; 960];
+        session
+            .send_system_audio_pcm_s16(&pcm, 10_000)
+            .expect("sys audio 1");
+
+        thread::sleep(Duration::from_millis(30));
+        session
+            .connect_wifi("127.0.0.1", port, "SysAudioPhone")
+            .expect("connect 2");
+        let gen2 = session.session_generation();
+        assert!(gen2 > gen1);
+
+        // Encoder must be reconfigured after reconnect (AudioNotConfigured until resent).
+        assert!(matches!(
+            session.send_system_audio_pcm_s16(&pcm, 20_000),
+            Err(SessionError::AudioNotConfigured)
+        ));
+        session
+            .send_audio_config(false, 1, 480, 0)
+            .expect("cfg 2");
+        session
+            .send_system_audio_pcm_s16(&pcm, 20_000)
+            .expect("sys audio 2");
+
+        thread::sleep(Duration::from_millis(50));
+        session.disconnect();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn file_transfer_rejects_truncated_file_and_cleans_part() {
+        let dl_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("build")
+            .join("test_tmp")
+            .join("android_dl_trunc");
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        let _ = std::fs::create_dir_all(&dl_dir);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let (_ch, mut tx, _rx) =
+                mock_server_handshake(&mut sock, "host-uuid-file", "Test Host");
+            let start = FileStartPayload {
+                transfer_id: 77,
+                kind: core_proto::FileTransferKind::Download,
+                total_size: 100,
+                sha256: [0u8; 32],
+                filename: "truncated.bin".to_string(),
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ClipboardFile,
+                    FrameFlags::NONE,
+                    MSG_FILE_START,
+                    0,
+                    1,
+                    start.encode().unwrap(),
+                )
+                .unwrap(),
+            );
+            let chunk = FileChunkPayload {
+                transfer_id: 77,
+                offset: 0,
+                data: Bytes::from_static(&[1u8; 10]),
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ClipboardFile,
+                    FrameFlags::NONE,
+                    MSG_FILE_CHUNK,
+                    0,
+                    2,
+                    chunk.encode(),
+                )
+                .unwrap(),
+            );
+            let fin = FileFinishPayload {
+                transfer_id: 77,
+                ok: true,
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ClipboardFile,
+                    FrameFlags::NONE,
+                    MSG_FILE_FINISH,
+                    0,
+                    3,
+                    fin.encode(),
+                )
+                .unwrap(),
+            );
+            sock.flush().unwrap();
+            thread::sleep(Duration::from_millis(80));
+        });
+
+        let session = CoreSession::new();
+        session.set_download_dir(dl_dir.clone());
+        session
+            .connect_wifi("127.0.0.1", port, "FilePhone")
+            .expect("connect");
+
+        let mut completed = None;
+        for _ in 0..80 {
+            if let Some(ev) = session.poll_completed_file() {
+                completed = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(completed, Some((0u8, "truncated.bin".to_string())));
+        assert!(
+            !dl_dir.join("truncated.bin").exists(),
+            "truncated file must not be moved to final path"
+        );
+        assert!(
+            !dl_dir.join("truncated.bin.77.part").exists(),
+            "temporary .part file must be deleted"
+        );
+
+        session.disconnect();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dl_dir);
     }
 }

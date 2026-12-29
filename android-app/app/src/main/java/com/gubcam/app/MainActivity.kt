@@ -36,6 +36,7 @@ import com.gubcam.app.ui.theme.ThemePreference
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal enum class TransportMode(val label: String) {
     WIFI_TCP("Wi-Fi TCP"),
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val userStopped = AtomicBoolean(true)
     private val reconnecting = AtomicBoolean(false)
+    private val connectAttemptSeq = AtomicLong(0L)
 
     private lateinit var prefs: SharedPreferences
     private var lanDiscovery: LanDiscovery? = null
@@ -107,6 +109,7 @@ class MainActivity : ComponentActivity() {
     private var screenStreamer: ScreenProjectionStreamer? = null
     private var mediaProjectionPromptPending = false
     private var screenProjectionNeedsRestart = false
+    private var modeBeforeScreenPrompt: StreamOperatingMode? = null
     private var healthMonitor: DeviceHealthMonitor? = null
     private var currentPreviewSurface: Surface? = null
 
@@ -179,8 +182,10 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         mediaProjectionPromptPending = false
         if (uiState.operatingMode != StreamOperatingMode.SCREEN_MIRROR || !uiState.isStreaming) {
+            modeBeforeScreenPrompt = null
             return@registerForActivityResult
         }
+        val attemptAtLaunch = connectAttemptSeq.get()
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val data = result.data!!
             GubCamScreenService.onStopRequested = { runOnUiThread { stopStreaming() } }
@@ -193,7 +198,10 @@ class MainActivity : ComponentActivity() {
                 startService(svcIntent)
             }
             mainHandler.postDelayed({
-                if (uiState.operatingMode != StreamOperatingMode.SCREEN_MIRROR || !uiState.isStreaming) {
+                if (connectAttemptSeq.get() != attemptAtLaunch ||
+                    uiState.operatingMode != StreamOperatingMode.SCREEN_MIRROR ||
+                    !uiState.isStreaming
+                ) {
                     stopService(Intent(this, GubCamScreenService::class.java))
                     return@postDelayed
                 }
@@ -219,23 +227,44 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                         ).also { it.start(enableInternalAudio = true) }
+                        modeBeforeScreenPrompt = null
+                        mainHandler.removeCallbacks(scrcpyInputPollRunnable)
+                        mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
                     } else {
                         val msg = "MediaProjection returned null"
                         GubCamLogger.e("MainActivity", msg)
-                        uiState = uiState.copy(errorText = currentStrings().errScreenCaptureFailed(msg))
+                        stopService(Intent(this, GubCamScreenService::class.java))
+                        screenStreamer?.stop()
+                        screenStreamer = null
+                        handleScreenProjectionAborted(currentStrings().errScreenCaptureFailed(msg))
                     }
                 } catch (t: Throwable) {
                     GubCamLogger.e("MainActivity", "Screen capture failed", t)
-                    uiState = uiState.copy(
-                        errorText = currentStrings().errScreenCaptureFailed(
-                            GubCamLogger.formatThrowable(t),
-                        ),
+                    stopService(Intent(this, GubCamScreenService::class.java))
+                    screenStreamer?.stop()
+                    screenStreamer = null
+                    handleScreenProjectionAborted(
+                        currentStrings().errScreenCaptureFailed(GubCamLogger.formatThrowable(t)),
                     )
                 }
             }, 150L)
         } else {
             GubCamLogger.w("MainActivity", "Screen capture permission denied by user")
-            uiState = uiState.copy(errorText = currentStrings().errScreenCaptureDenied)
+            stopService(Intent(this, GubCamScreenService::class.java))
+            handleScreenProjectionAborted(currentStrings().errScreenCaptureDenied)
+        }
+    }
+
+    private fun handleScreenProjectionAborted(errorMessage: String) {
+        val prev = modeBeforeScreenPrompt
+        modeBeforeScreenPrompt = null
+        mainHandler.removeCallbacks(scrcpyInputPollRunnable)
+        if (prev != null && prev != StreamOperatingMode.SCREEN_MIRROR && uiState.isStreaming) {
+            applyOperatingMode(prev, notifyHost = true)
+            uiState = uiState.copy(errorText = errorMessage)
+        } else {
+            stopStreaming()
+            uiState = uiState.copy(errorText = errorMessage)
         }
     }
 
@@ -292,15 +321,27 @@ class MainActivity : ComponentActivity() {
                     }
                     // Also probe `adb reverse` endpoint periodically so either side can initiate!
                     if (!userStopped.get() && reconnecting.compareAndSet(false, true)) {
+                        val attemptId = connectAttemptSeq.get()
+                        val modeSnap = uiState.operatingMode.protocolMode
+                        val mutedSnap = uiState.localMuted
                         ioExecutor.execute {
+                            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                                mainHandler.post { reconnecting.set(false) }
+                                return@execute
+                            }
                             val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
                             val port = uiState.hostPort.toIntOrNull() ?: DEFAULT_PORT
                             val ok = NativeBridge.connectWifi("127.0.0.1", port, devName)
+                            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                                if (ok) NativeBridge.disconnect()
+                                mainHandler.post { reconnecting.set(false) }
+                                return@execute
+                            }
                             if (!ok) {
                                 NativeBridge.startUsbListener(devName)
                             } else {
-                                NativeBridge.sendOperatingMode(uiState.operatingMode.protocolMode, true)
-                                NativeBridge.sendMuteState(uiState.localMuted)
+                                NativeBridge.sendOperatingMode(modeSnap, true)
+                                NativeBridge.sendMuteState(mutedSnap)
                                 capsSentForConn = false
                             }
                             mainHandler.postDelayed({ reconnecting.set(false) }, 1_800L)
@@ -312,14 +353,26 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState.copy(statusText = "Reconnecting...")
                     }
                     if (reconnecting.compareAndSet(false, true)) {
+                        val attemptId = connectAttemptSeq.get()
+                        val modeSnap = uiState.operatingMode.protocolMode
+                        val mutedSnap = uiState.localMuted
                         val host = uiState.hostIp.trim()
                         val port = uiState.hostPort.toIntOrNull() ?: DEFAULT_PORT
                         val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
                         ioExecutor.execute {
+                            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                                mainHandler.post { reconnecting.set(false) }
+                                return@execute
+                            }
                             val ok = NativeBridge.connectWifi(host, port, devName)
+                            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                                if (ok) NativeBridge.disconnect()
+                                mainHandler.post { reconnecting.set(false) }
+                                return@execute
+                            }
                             if (ok) {
-                                NativeBridge.sendOperatingMode(uiState.operatingMode.protocolMode, true)
-                                NativeBridge.sendMuteState(uiState.localMuted)
+                                NativeBridge.sendOperatingMode(modeSnap, true)
+                                NativeBridge.sendMuteState(mutedSnap)
                                 capsSentForConn = false
                             }
                             mainHandler.postDelayed({ reconnecting.set(false) }, 2_000L)
@@ -1083,6 +1136,9 @@ class MainActivity : ComponentActivity() {
 
         userStopped.set(false)
         capsSentForConn = false
+        modeBeforeScreenPrompt = null
+        val attemptId = connectAttemptSeq.incrementAndGet()
+        val localMutedSnap = uiState.localMuted
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         uiState = uiState.copy(
             isConnecting = true,
@@ -1095,6 +1151,9 @@ class MainActivity : ComponentActivity() {
         )
 
         ioExecutor.execute {
+            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                return@execute
+            }
             var connectedIp: String? = null
             val ok = if (transport == TransportMode.USB_ADB) {
                 // First try dialing PC listener via `adb reverse tcp:51740 tcp:51740`;
@@ -1107,6 +1166,9 @@ class MainActivity : ComponentActivity() {
             } else {
                 var success = false
                 for (ip in candidates) {
+                    if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                        break
+                    }
                     if (ip.isBlank()) continue
                     if (NativeBridge.connectWifi(ip, port, deviceName)) {
                         connectedIp = ip
@@ -1117,9 +1179,17 @@ class MainActivity : ComponentActivity() {
                 success
             }
 
+            if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
+                if (ok) {
+                    NativeBridge.disconnect()
+                }
+                return@execute
+            }
+
             if (!ok) {
                 userStopped.set(true)
                 runOnUiThread {
+                    if (connectAttemptSeq.get() != attemptId) return@runOnUiThread
                     uiState = uiState.copy(
                         isConnecting = false,
                         isStreaming = false,
@@ -1136,11 +1206,16 @@ class MainActivity : ComponentActivity() {
 
             if (NativeBridge.isConnected()) {
                 NativeBridge.sendOperatingMode(opMode.protocolMode, true)
-                NativeBridge.sendMuteState(uiState.localMuted)
+                NativeBridge.sendMuteState(localMutedSnap)
             }
 
             runOnUiThread {
-                if (uiState.externalUsbScrcpy) return@runOnUiThread
+                if (connectAttemptSeq.get() != attemptId ||
+                    userStopped.get() ||
+                    uiState.externalUsbScrcpy
+                ) {
+                    return@runOnUiThread
+                }
                 val chosenHost = connectedIp ?: uiState.hostIp
                 if (connectedIp != null) {
                     prefs.edit().putString("hostIp", chosenHost).apply()
@@ -1218,9 +1293,10 @@ class MainActivity : ComponentActivity() {
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     mediaProjectionPromptPending = true
                     mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+                } else {
+                    mainHandler.removeCallbacks(scrcpyInputPollRunnable)
+                    mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
                 }
-                mainHandler.removeCallbacks(scrcpyInputPollRunnable)
-                mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
             }
 
             StreamOperatingMode.CAMERA_AUDIO -> {
@@ -1299,6 +1375,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val prevMode = uiState.operatingMode
+        if (uiState.isStreaming && mode == StreamOperatingMode.SCREEN_MIRROR) {
+            modeBeforeScreenPrompt = prevMode
+        } else {
+            modeBeforeScreenPrompt = null
+        }
         uiState = uiState.copy(operatingMode = mode, errorText = null)
         if (mode == StreamOperatingMode.SCREEN_MIRROR) {
             liveAudioStats = AudioStats(
@@ -1459,30 +1541,60 @@ class MainActivity : ComponentActivity() {
         val completedFile = try { NativeBridge.pollCompletedFile() } catch (_: Throwable) { "" }
         if (completedFile.length > 2 && completedFile[1] == ':') {
             val kind = completedFile[0]
-            val srcPath = completedFile.substring(2)
-            val srcFile = File(srcPath)
-            if (srcFile.exists() && kind == '1' && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, srcFile.name)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+            val payload = completedFile.substring(2)
+            if (kind == '0') {
+                GubCamLogger.w("MainActivity", "File transfer failed: $payload")
+                uiState = uiState.copy(errorText = "File transfer failed: $payload")
+            } else {
+                val srcFile = File(payload)
+                ioExecutor.execute {
+                    var saveOk = srcFile.exists()
+                    var saveErr: String? = null
+                    if (saveOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try {
+                            val mime = if (kind == '2' || srcFile.extension.equals("apk", ignoreCase = true)) {
+                                "application/vnd.android.package-archive"
+                            } else {
+                                "application/octet-stream"
+                            }
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, srcFile.name)
+                                put(MediaStore.Downloads.MIME_TYPE, mime)
+                            }
+                            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                ?: throw IllegalStateException("MediaStore insert returned null")
+                            val out = contentResolver.openOutputStream(uri)
+                                ?: throw IllegalStateException("openOutputStream returned null")
+                            out.use { dst ->
+                                srcFile.inputStream().use { inp -> inp.copyTo(dst) }
+                            }
+                            srcFile.delete()
+                        } catch (t: Throwable) {
+                            saveOk = false
+                            saveErr = GubCamLogger.formatThrowable(t)
+                            GubCamLogger.e("MainActivity", "Failed saving received file ${srcFile.name}", t)
+                        }
+                    } else if (!saveOk) {
+                        saveErr = "missing temp file"
                     }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                    runOnUiThread {
+                        if (saveOk) {
+                            uiState = uiState.copy(errorText = null, statusText = "Received: ${srcFile.name}")
+                        } else {
+                            uiState = uiState.copy(errorText = "File save failed (${srcFile.name}): ${saveErr ?: "?"}")
                         }
                     }
-                } catch (_: Throwable) {}
+                }
             }
-            uiState = uiState.copy(errorText = null, statusText = "Received: ${srcFile.name}")
         }
     }
 
     private fun stopStreaming() {
         android.util.Log.i("GubCamMain", "stopStreaming prevMode=${uiState.operatingMode}")
+        connectAttemptSeq.incrementAndGet()
         mediaProjectionPromptPending = false
         screenProjectionNeedsRestart = false
+        modeBeforeScreenPrompt = null
         userStopped.set(true)
         reconnecting.set(false)
         capsSentForConn = false

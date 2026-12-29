@@ -100,6 +100,12 @@ if (Test-Path -Path $RegSubkey) {
     Remove-Item -Path $RegSubkey -Recurse -Force
 }
 
+# Update installer metadata if present so re-install/status stays accurate
+$InstallerKey = "$RootRegKey\Installer"
+if (Test-Path -Path $InstallerKey) {
+    New-ItemProperty -Path $InstallerKey -Name "VCamInstalled" -Value 0 -PropertyType DWord -Force | Out-Null
+}
+
 # Remove HKLM:\SOFTWARE\GubCam if empty
 if (Test-Path -Path $RootRegKey) {
     $childKeys = @(Get-ChildItem -Path $RootRegKey -ErrorAction SilentlyContinue)
@@ -110,10 +116,10 @@ if (Test-Path -Path $RootRegKey) {
     }
 }
 
-# Remove shared-memory ring file
+# Remove shared-memory ring file (non-fatal if another app still holds it open)
 if (-not [string]::IsNullOrWhiteSpace($ringPath) -and (Test-Path -Path $ringPath -PathType Leaf)) {
     Write-Host "Removing shared-memory ring file: $ringPath" -ForegroundColor Cyan
-    Remove-Item -Path $ringPath -Force
+    Remove-Item -Path $ringPath -Force -ErrorAction SilentlyContinue
 }
 
 # Verify zero leftover registry keys

@@ -2265,6 +2265,7 @@ pub struct SettingsDrawerInput<'a> {
     pub vcam_os_supported: bool,
     pub vcam_clsid_registered: bool,
     pub vcam_installing: bool,
+    pub vcam_uninstalling: bool,
     pub vcam_last_error: Option<&'a str>,
     pub cf_open: bool,
     pub cf_always_on_top: bool,
@@ -2334,6 +2335,7 @@ pub struct SettingsDrawerActions {
     pub set_close_to_tray: Option<bool>,
     pub toggle_vcam: bool,
     pub install_vcam: bool,
+    pub uninstall_vcam: bool,
     pub set_vcam_freeze: Option<bool>,
     pub set_vcam_privacy: Option<bool>,
     pub set_vcam_sim: Option<bool>,
@@ -2901,6 +2903,7 @@ pub fn draw_settings_drawer(
                                             .color(scheme.warning()),
                                     );
                                 } else if !input.vcam_clsid_registered {
+                                    let busy = input.vcam_installing || input.vcam_uninstalling;
                                     ui.label(
                                         RichText::new(s.tip_vcam_not_registered)
                                             .size(11.0)
@@ -2913,7 +2916,7 @@ pub fn draw_settings_drawer(
                                         s.btn_install_vcam
                                     };
                                     let install_r = ui.add_enabled(
-                                        !input.vcam_installing,
+                                        !busy,
                                         egui::Button::new(
                                             RichText::new(btn_label)
                                                 .size(12.0)
@@ -2926,10 +2929,36 @@ pub fn draw_settings_drawer(
                                         .min_size(Vec2::new(ui.available_width(), 32.0)),
                                     );
                                     install_r.widget_info(|| {
-                                        WidgetInfo::labeled(Role::Button, !input.vcam_installing, btn_label)
+                                        WidgetInfo::labeled(Role::Button, !busy, btn_label)
                                     });
                                     if install_r.clicked() {
                                         actions.install_vcam = true;
+                                    }
+                                } else {
+                                    let busy = input.vcam_installing || input.vcam_uninstalling;
+                                    ui.add_space(2.0);
+                                    let btn_label = if input.vcam_uninstalling {
+                                        s.btn_uninstalling_vcam
+                                    } else {
+                                        s.btn_uninstall_vcam
+                                    };
+                                    let uninstall_r = ui.add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            RichText::new(btn_label)
+                                                .size(12.0)
+                                                .color(scheme.on_error_container),
+                                        )
+                                        .fill(with_alpha(scheme.error_container, 0.55))
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(Vec2::new(ui.available_width(), 30.0)),
+                                    );
+                                    uninstall_r.widget_info(|| {
+                                        WidgetInfo::labeled(Role::Button, !busy, btn_label)
+                                    });
+                                    if uninstall_r.clicked() {
+                                        actions.uninstall_vcam = true;
                                     }
                                 }
 
@@ -4821,6 +4850,7 @@ pub fn draw_vcam_install_modal(
     root_rect: Rect,
     m3e: &M3EState,
     installing: bool,
+    dont_show_again: &mut bool,
 ) -> VCamInstallModalActions {
     let mut actions = VCamInstallModalActions::default();
     let scheme = &m3e.scheme;
@@ -4866,7 +4896,17 @@ pub fn draw_vcam_install_modal(
                                 .size(13.0)
                                 .color(scheme.on_surface_variant),
                         );
-                        ui.add_space(20.0);
+                        ui.add_space(14.0);
+                        ui.add_enabled(
+                            !installing,
+                            egui::Checkbox::new(
+                                dont_show_again,
+                                RichText::new(s.chk_dont_show_again)
+                                    .size(12.5)
+                                    .color(scheme.on_surface_variant),
+                            ),
+                        );
+                        ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;

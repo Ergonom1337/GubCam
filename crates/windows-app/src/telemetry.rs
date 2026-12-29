@@ -37,7 +37,6 @@ pub struct TelemetrySnapshot {
     #[allow(dead_code)]
     pub fps: f32,
     pub rtt_ms: f32,
-    pub e2e_latency_ms: f32,
     pub bitrate_kbps: u32,
     #[allow(dead_code)]
     pub codec_label: String,
@@ -57,6 +56,7 @@ pub struct ThermalGuard {
     target_height: u16,
     target_fps: u16,
     target_bitrate_kbps: u32,
+    target_codec: VideoCodec,
 }
 
 impl ThermalGuard {
@@ -69,23 +69,33 @@ impl ThermalGuard {
         target_height: u16,
         target_fps: u16,
         target_bitrate_kbps: u32,
+        target_codec: VideoCodec,
+        enabled: bool,
     ) -> Self {
         Self {
-            enabled: true,
+            enabled,
             level: ThrottleLevel::Normal,
             target_width,
             target_height,
             target_fps,
             target_bitrate_kbps,
+            target_codec,
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_target_profile(&mut self, width: u16, height: u16, fps: u16, bitrate_kbps: u32) {
+    pub fn set_target_profile(
+        &mut self,
+        width: u16,
+        height: u16,
+        fps: u16,
+        bitrate_kbps: u32,
+        codec: VideoCodec,
+    ) {
         self.target_width = width;
         self.target_height = height;
         self.target_fps = fps;
         self.target_bitrate_kbps = bitrate_kbps;
+        self.target_codec = codec;
     }
 
     pub fn level(&self) -> ThrottleLevel {
@@ -138,7 +148,7 @@ impl ThermalGuard {
                 width: self.target_width,
                 height: self.target_height,
                 fps: self.target_fps,
-                codec: VideoCodec::H264,
+                codec: self.target_codec,
                 bitrate_kbps: self.target_bitrate_kbps,
             }],
             ThrottleLevel::Moderate => {
@@ -149,7 +159,7 @@ impl ThermalGuard {
                     width: self.target_width.min(1280),
                     height: self.target_height.min(720),
                     fps: self.target_fps.min(30),
-                    codec: VideoCodec::H264,
+                    codec: self.target_codec,
                     bitrate_kbps: bitrate,
                 }]
             }
@@ -162,7 +172,7 @@ impl ThermalGuard {
                         width: self.target_width.min(960),
                         height: self.target_height.min(540),
                         fps: self.target_fps.min(24),
-                        codec: VideoCodec::H264,
+                        codec: self.target_codec,
                         bitrate_kbps: bitrate,
                     },
                     CameraControlCmd::SetTorch {
@@ -183,7 +193,7 @@ mod tests {
 
     #[test]
     fn thermal_guard_hysteresis_transitions() {
-        let mut guard = ThermalGuard::new(1920, 1080, 60, 6000);
+        let mut guard = ThermalGuard::new(1920, 1080, 60, 6000, VideoCodec::H264, true);
         assert_eq!(guard.level(), ThrottleLevel::Normal);
 
         // Safe temp -> no change
@@ -235,7 +245,7 @@ mod tests {
 
     #[test]
     fn thermal_status_alone_triggers_throttle() {
-        let mut guard = ThermalGuard::new(1920, 1080, 30, 4000);
+        let mut guard = ThermalGuard::new(1920, 1080, 30, 4000, VideoCodec::H264, true);
         assert!(guard.evaluate(35.0, 2).is_some());
         assert_eq!(guard.level(), ThrottleLevel::Moderate);
         // Must not restore while thermal_status is still elevated even if temp is low.
@@ -243,5 +253,36 @@ mod tests {
         assert_eq!(guard.level(), ThrottleLevel::Moderate);
         assert!(guard.evaluate(35.0, 3).is_some());
         assert_eq!(guard.level(), ThrottleLevel::Severe);
+    }
+
+    #[test]
+    fn thermal_guard_respects_disabled_flag_and_preserves_hevc_profile() {
+        let mut guard = ThermalGuard::new(1920, 1080, 30, 4000, VideoCodec::Hevc, false);
+        assert!(guard.evaluate(50.0, 4).is_none());
+        assert_eq!(guard.level(), ThrottleLevel::Normal);
+
+        guard.enabled = true;
+        guard.set_target_profile(2560, 1440, 60, 8000, VideoCodec::Hevc);
+
+        let mod_cmds = guard.evaluate(42.0, 1).expect("moderate throttle");
+        assert!(matches!(
+            mod_cmds[0],
+            CameraControlCmd::SetStreamFormat {
+                codec: VideoCodec::Hevc,
+                ..
+            }
+        ));
+
+        let restore_cmds = guard.evaluate(37.0, 0).expect("restore");
+        assert!(matches!(
+            restore_cmds[0],
+            CameraControlCmd::SetStreamFormat {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                codec: VideoCodec::Hevc,
+                bitrate_kbps: 8000,
+            }
+        ));
     }
 }

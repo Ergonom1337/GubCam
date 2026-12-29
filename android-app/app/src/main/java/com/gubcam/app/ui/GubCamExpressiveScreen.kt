@@ -6,6 +6,7 @@ import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.SurfaceTexture
 import android.os.Build
+import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -17,9 +18,13 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -94,6 +99,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -432,7 +440,6 @@ internal fun GubCamExpressiveScreen(
                     strings = strings,
                     peakDbfs = vuPeakDbfs,
                     isStreaming = micActive,
-                    isAudioMode = state.operatingMode == StreamOperatingMode.AUDIO_ONLY,
                     localMuted = state.localMuted,
                     remoteMuted = state.remoteMuted,
                 )
@@ -1432,28 +1439,104 @@ private fun CalmAudioVuBar(
     strings: GubCamStrings,
     peakDbfs: Float,
     isStreaming: Boolean,
-    isAudioMode: Boolean,
     localMuted: Boolean,
     remoteMuted: Boolean,
 ) {
     val effectiveMuted = localMuted || remoteMuted
-    val emphasized = isStreaming || isAudioMode
-    val targetNorm = if (isStreaming && !effectiveMuted) {
-        ((peakDbfs + 60f) / 60f).coerceIn(0f, 1f)
+    val active = isStreaming && !effectiveMuted
+    val emphasized = isStreaming
+    val rawNorm = if (active) {
+        ((peakDbfs + 56f) / 56f).coerceIn(0f, 1f)
     } else {
         0f
     }
-    val smoothNorm by animateFloatAsState(
-        targetValue = targetNorm,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 900f),
-        label = "vu_smooth",
-    )
+    val rawPct = (rawNorm * 100f).roundToInt().coerceIn(0, 100)
+
+    val barAnim = remember { Animatable(0f) }
+    LaunchedEffect(rawNorm, active) {
+        if (!active) {
+            barAnim.animateTo(0f, animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing))
+        } else if (rawNorm >= barAnim.value) {
+            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 30, easing = LinearEasing))
+        } else {
+            barAnim.animateTo(rawNorm, animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing))
+        }
+    }
+
+    var peakHold by remember { mutableFloatStateOf(0f) }
+    var peakHoldSetMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(rawNorm, active) {
+        if (!active) {
+            peakHold = 0f
+            peakHoldSetMs = 0L
+        } else if (rawNorm >= peakHold) {
+            peakHold = rawNorm
+            peakHoldSetMs = SystemClock.elapsedRealtime()
+        }
+    }
+    LaunchedEffect(active, peakHold > 0.01f) {
+        if (!active) return@LaunchedEffect
+        var lastTickMs = SystemClock.elapsedRealtime()
+        while (peakHold > 0.01f) {
+            delay(33L)
+            val nowMs = SystemClock.elapsedRealtime()
+            val dtSec = ((nowMs - lastTickMs).coerceAtLeast(1L)) / 1000f
+            lastTickMs = nowMs
+            if (nowMs - peakHoldSetMs >= 600L) {
+                val decayed = (peakHold - 0.75f * dtSec).coerceAtLeast(barAnim.value)
+                peakHold = if (decayed < 0.01f) 0f else decayed
+            }
+        }
+    }
+
+    var displayedPct by remember { mutableIntStateOf(0) }
+    var pendingWindowMaxPct by remember { mutableIntStateOf(0) }
+    var lastPctUpdateMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(rawPct, active) {
+        if (!active) {
+            displayedPct = 0
+            pendingWindowMaxPct = 0
+            lastPctUpdateMs = SystemClock.elapsedRealtime()
+            return@LaunchedEffect
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        if (rawPct > pendingWindowMaxPct) {
+            pendingWindowMaxPct = rawPct
+        }
+        val elapsedMs = nowMs - lastPctUpdateMs
+        val isRapidOnset = displayedPct == 0 && rawPct >= 4
+        val isSharpJump = rawPct >= displayedPct + 12
+        val isSilenceDrop = rawPct == 0 && displayedPct > 0 && elapsedMs >= 150L
+        when {
+            isRapidOnset || isSharpJump -> {
+                displayedPct = rawPct
+                pendingWindowMaxPct = rawPct
+                lastPctUpdateMs = nowMs
+            }
+            isSilenceDrop -> {
+                displayedPct = 0
+                pendingWindowMaxPct = 0
+                lastPctUpdateMs = nowMs
+            }
+            elapsedMs >= 180L -> {
+                val winMax = pendingWindowMaxPct
+                displayedPct = if (winMax == 0) {
+                    0
+                } else {
+                    (displayedPct * 0.25f + winMax * 0.75f).roundToInt().coerceIn(0, 100)
+                }
+                pendingWindowMaxPct = rawPct
+                lastPctUpdateMs = nowMs
+            }
+        }
+    }
 
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
     val mutedColor = MaterialTheme.colorScheme.outline
     val nominalColor = MaterialTheme.colorScheme.tertiary
     val clipColor = MaterialTheme.colorScheme.error
     val hotColor = Color(0xFFFFB300)
+    val smoothNorm = barAnim.value
 
     Surface(
         modifier = Modifier
@@ -1481,12 +1564,14 @@ private fun CalmAudioVuBar(
                 val levelText = when {
                     remoteMuted -> strings.mutedByPcBadge
                     localMuted -> strings.mutedBadge
-                    !isStreaming || peakDbfs <= -90f -> strings.standbyBadge
-                    else -> "%.1f dBFS".format(peakDbfs)
+                    !isStreaming -> strings.standbyBadge
+                    else -> "$displayedPct%"
                 }
                 Text(
                     text = levelText,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = if (effectiveMuted) {
                         MaterialTheme.colorScheme.error
                     } else {
@@ -1510,8 +1595,8 @@ private fun CalmAudioVuBar(
                     val fillWidth = (size.width * smoothNorm).coerceAtLeast(size.height)
                     val fillColor = when {
                         effectiveMuted -> mutedColor
-                        peakDbfs >= -3f -> clipColor
-                        peakDbfs >= -12f -> hotColor
+                        smoothNorm >= 0.94f -> clipColor
+                        smoothNorm >= 0.78f -> hotColor
                         else -> nominalColor
                     }
                     drawRoundRect(
@@ -1521,13 +1606,29 @@ private fun CalmAudioVuBar(
                     )
                 }
                 val tickColor = Color.Black.copy(alpha = 0.14f)
-                for (db in listOf(-48f, -24f, -12f, -6f)) {
-                    val x = size.width * ((db + 60f) / 60f)
+                for (frac in listOf(0.25f, 0.50f, 0.75f, 0.90f)) {
+                    val x = size.width * frac
                     drawLine(
                         color = tickColor,
                         start = Offset(x, 1f),
                         end = Offset(x, size.height - 1f),
                         strokeWidth = 1.5f,
+                    )
+                }
+                if (active && peakHold > 0.02f) {
+                    val markerW = 2.5.dp.toPx()
+                    val markerX = (size.width * peakHold - markerW / 2f)
+                        .coerceIn(0f, (size.width - markerW).coerceAtLeast(0f))
+                    val markerColor = when {
+                        peakHold >= 0.94f -> clipColor
+                        peakHold >= 0.78f -> hotColor
+                        else -> nominalColor
+                    }
+                    drawRoundRect(
+                        color = markerColor,
+                        topLeft = Offset(markerX, 0f),
+                        size = Size(markerW, size.height),
+                        cornerRadius = CornerRadius(markerW / 2f, markerW / 2f),
                     )
                 }
             }

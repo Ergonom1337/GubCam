@@ -4,8 +4,8 @@
 //! to 4-byte length-prefixed AVCC `SimpleBlock`s inside Matroska clusters, and PNG screenshots
 //! are emitted using zlib-stored DEFLATE blocks with Adler-32 and IEEE CRC-32 checksums.
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use core_proto::{split_annexb_nals, AudioCodec, VideoCodec};
@@ -49,14 +49,66 @@ pub fn resolve_captures_dir(portable: bool, data_dir: &Path) -> PathBuf {
     resolve_captures_dir_with_custom(portable, data_dir, None)
 }
 
-/// Pure-Rust zero-reencode Matroska (`.mkv`) muxer for H.264 (+ optional Opus or PCM audio).
+/// Result of delivering an updated `VideoConfig` to an active [`MediaRecorder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoConfigOutcome {
+    /// Configuration was applied (or matched the active stream header).
+    Accepted,
+    /// Ignored because the recorder is still waiting for the user-requested recording codec.
+    IgnoredWaitingExpected,
+    /// Incompatible codec change occurred after the MKV header was written; caller should finish
+    /// this file and start a new segment.
+    CodecChangedNeedsSplit,
+}
+
+/// Atomically creates a new file in `dir` without ever overwriting an existing file.
+/// Tries `{stem}.{ext}`, then `{stem}_1.{ext}` .. `{stem}_9999.{ext}`.
+pub fn create_unique_file(dir: &Path, stem: &str, ext: &str) -> Result<(PathBuf, File), String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err(format!(
+            "Failed to create directory {}: {e}",
+            dir.display()
+        ));
+    }
+    let clean_ext = ext.trim_start_matches('.');
+    for idx in 0u32..10_000 {
+        let name = if idx == 0 {
+            format!("{stem}.{clean_ext}")
+        } else {
+            format!("{stem}_{idx}.{clean_ext}")
+        };
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create file {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Failed to allocate unique filename for {stem}.{clean_ext} in {}",
+        dir.display()
+    ))
+}
+
+/// Pure-Rust zero-reencode Matroska (`.mkv`) muxer for H.264/HEVC (+ optional Opus or PCM audio).
 pub struct MediaRecorder {
-    file: BufWriter<File>,
+    file: Option<BufWriter<File>>,
     path: PathBuf,
     width: u16,
     height: u16,
     fps: u16,
     video_codec: VideoCodec,
+    expected_codec: Option<VideoCodec>,
+    codec_confirmed: bool,
     audio_codec: Option<AudioCodec>,
     cached_vps: Option<Vec<u8>>,
     cached_sps: Option<Vec<u8>>,
@@ -66,6 +118,7 @@ pub struct MediaRecorder {
     segment_data_start: u64,
     duration_pos: Option<u64>,
     base_pts_us: Option<u64>,
+    audio_pts_offset_us: Option<i64>,
     last_ts_ms: u64,
     cluster_buf: Vec<u8>,
     cluster_base_ms: u64,
@@ -73,11 +126,13 @@ pub struct MediaRecorder {
     bytes_written: u64,
     video_frames: u64,
     audio_frames: u64,
+    write_error: Option<String>,
+    finished: bool,
 }
 
 impl MediaRecorder {
-    /// Opens a new `.mkv` recording file. The Matroska header is deferred until the first
-    /// H.264 keyframe carrying SPS and PPS arrives so `CodecPrivate` (AVCC) is valid.
+    /// Opens a new `.mkv` recording file atomically without overwriting existing files.
+    #[allow(dead_code)]
     pub fn start(
         path: &Path,
         width: u16,
@@ -86,18 +141,85 @@ impl MediaRecorder {
         video_codec: VideoCodec,
         audio_codec: Option<AudioCodec>,
     ) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let file = File::create(path)
-            .map_err(|e| format!("Failed to create recording {}: {e}", path.display()))?;
-        Ok(Self {
-            file: BufWriter::new(file),
-            path: path.to_path_buf(),
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GubCam");
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("mkv");
+        let (final_path, file) = create_unique_file(dir, stem, ext)?;
+        Ok(Self::from_file(
+            final_path,
+            file,
+            width,
+            height,
+            fps,
+            video_codec,
+            None,
+            audio_codec,
+        ))
+    }
+
+    /// Opens a uniquely named `.mkv` recording file in `dir`. When `expected_codec` is `Some(c)`
+    /// and differs from `initial_video_codec`, incoming frames are held until `on_video_config`
+    /// confirms `c` so the MKV header can never mismatch the bitstream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_unique(
+        dir: &Path,
+        stem: &str,
+        width: u16,
+        height: u16,
+        fps: u16,
+        initial_video_codec: VideoCodec,
+        expected_codec: Option<VideoCodec>,
+        audio_codec: Option<AudioCodec>,
+    ) -> Result<Self, String> {
+        let (final_path, file) = create_unique_file(dir, stem, "mkv")?;
+        Ok(Self::from_file(
+            final_path,
+            file,
+            width,
+            height,
+            fps,
+            initial_video_codec,
+            expected_codec,
+            audio_codec,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_file(
+        path: PathBuf,
+        file: File,
+        width: u16,
+        height: u16,
+        fps: u16,
+        initial_video_codec: VideoCodec,
+        expected_codec: Option<VideoCodec>,
+        audio_codec: Option<AudioCodec>,
+    ) -> Self {
+        let (video_codec, codec_confirmed) = match expected_codec {
+            Some(exp) if exp != initial_video_codec => (exp, false),
+            Some(exp) => (exp, true),
+            None => (initial_video_codec, true),
+        };
+        Self {
+            file: Some(BufWriter::new(file)),
+            path,
             width: width.max(2),
             height: height.max(2),
             fps: fps.max(1),
             video_codec,
+            expected_codec,
+            codec_confirmed,
             audio_codec,
             cached_vps: None,
             cached_sps: None,
@@ -107,6 +229,7 @@ impl MediaRecorder {
             segment_data_start: 0,
             duration_pos: None,
             base_pts_us: None,
+            audio_pts_offset_us: None,
             last_ts_ms: 0,
             cluster_buf: Vec::with_capacity(128 * 1024),
             cluster_base_ms: 0,
@@ -114,7 +237,55 @@ impl MediaRecorder {
             bytes_written: 0,
             video_frames: 0,
             audio_frames: 0,
-        })
+            write_error: None,
+            finished: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn header_written(&self) -> bool {
+        self.header_written
+    }
+
+    pub fn codec_confirmed(&self) -> bool {
+        self.codec_confirmed
+    }
+
+    pub fn set_audio_codec_if_unwritten(&mut self, audio_codec: Option<AudioCodec>) {
+        if !self.header_written {
+            self.audio_codec = audio_codec;
+        }
+    }
+
+    /// Updates cached stream parameters and CSD when a `VideoConfig` arrives.
+    pub fn on_video_config(
+        &mut self,
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        fps: u16,
+        csd_annexb: &[u8],
+    ) -> VideoConfigOutcome {
+        if !self.header_written {
+            if self.expected_codec.is_some_and(|exp| exp != codec) {
+                return VideoConfigOutcome::IgnoredWaitingExpected;
+            }
+            self.video_codec = codec;
+            self.width = width.max(2);
+            self.height = height.max(2);
+            self.fps = fps.max(1);
+            self.cached_vps = None;
+            self.cached_sps = None;
+            self.cached_pps = None;
+            self.codec_confirmed = true;
+            self.prime_csd_annexb(csd_annexb);
+            VideoConfigOutcome::Accepted
+        } else if codec == self.video_codec {
+            self.prime_csd_annexb(csd_annexb);
+            VideoConfigOutcome::Accepted
+        } else {
+            VideoConfigOutcome::CodecChangedNeedsSplit
+        }
     }
 
     /// Updates cached VPS/SPS/PPS from standalone CSD (e.g. `VideoConfigPayload::csd_bytes`).
@@ -142,6 +313,9 @@ impl MediaRecorder {
 
     /// Appends an H.264 or H.265 (HEVC) Annex-B access unit directly without re-encoding.
     pub fn push_video_annexb(&mut self, annexb: &[u8], is_keyframe: bool, pts_us: u64) {
+        if self.write_error.is_some() || !self.codec_confirmed {
+            return;
+        }
         let nals = split_annexb_nals(annexb);
         if nals.is_empty() {
             return;
@@ -182,6 +356,7 @@ impl MediaRecorder {
             }
             if let Err(err) = self.write_header(&sps, &pps) {
                 tracing::warn!(error = %err, "Failed to write MKV header");
+                self.write_error = Some(err);
                 return;
             }
             self.header_written = true;
@@ -207,7 +382,11 @@ impl MediaRecorder {
             || ts_ms.saturating_sub(self.cluster_base_ms) >= 2_000
             || ts_ms < self.cluster_base_ms
         {
-            let _ = self.flush_cluster();
+            if let Err(err) = self.flush_cluster() {
+                tracing::warn!(error = %err, "Failed to flush MKV cluster (video)");
+                self.write_error = Some(err);
+                return;
+            }
             self.open_cluster(ts_ms);
         }
 
@@ -219,15 +398,23 @@ impl MediaRecorder {
 
     /// Appends an encoded audio frame (`A_OPUS` or `A_PCM/INT/LIT` 48 kHz mono 16-bit).
     pub fn push_audio(&mut self, payload: &[u8], pts_us: u64) {
-        if !self.header_written || self.audio_codec.is_none() || payload.is_empty() {
+        if self.write_error.is_some()
+            || !self.header_written
+            || self.audio_codec.is_none()
+            || payload.is_empty()
+        {
             return;
         }
-        let ts_ms = self.relative_ms(pts_us);
+        let ts_ms = self.audio_relative_ms(pts_us);
         if !self.cluster_open
             || ts_ms.saturating_sub(self.cluster_base_ms) >= 2_000
             || ts_ms < self.cluster_base_ms
         {
-            let _ = self.flush_cluster();
+            if let Err(err) = self.flush_cluster() {
+                tracing::warn!(error = %err, "Failed to flush MKV cluster (audio)");
+                self.write_error = Some(err);
+                return;
+            }
             self.open_cluster(ts_ms);
         }
         let rel_ms = (ts_ms as i64 - self.cluster_base_ms as i64).clamp(-32768, 32767) as i16;
@@ -237,17 +424,31 @@ impl MediaRecorder {
     }
 
     /// Flushes the final cluster, patches Segment size & Duration if header was written, and closes.
+    /// Removes empty temporary files and returns an error when no keyframe was recorded or an I/O
+    /// error occurred during recording.
     pub fn finish(mut self) -> Result<RecordingSummary, String> {
-        if self.header_written {
-            self.flush_cluster()?;
-            self.patch_segment_and_duration()?;
+        self.finished = true;
+        if let Some(err) = self.write_error.take() {
+            drop(self.file.take());
+            if self.bytes_written == 0 {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            return Err(err);
         }
-        self.file
-            .flush()
-            .map_err(|e| format!("Failed to flush MKV file: {e}"))?;
+        if !self.header_written || self.video_frames == 0 {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+            return Err("No video keyframe recorded".to_string());
+        }
+        self.flush_cluster()?;
+        self.patch_segment_and_duration()?;
+        if let Some(mut f) = self.file.take() {
+            f.flush()
+                .map_err(|e| format!("Failed to flush MKV file: {e}"))?;
+        }
         let duration_secs = self.duration_secs();
         Ok(RecordingSummary {
-            path: self.path,
+            path: self.path.clone(),
             duration_secs,
             bytes: self.bytes_written,
             video_frames: self.video_frames,
@@ -272,9 +473,25 @@ impl MediaRecorder {
         pts_us.saturating_sub(base) / 1000
     }
 
+    fn audio_relative_ms(&mut self, pts_us: u64) -> u64 {
+        let base = *self.base_pts_us.get_or_insert(pts_us);
+        let offset = *self.audio_pts_offset_us.get_or_insert_with(|| {
+            if pts_us.abs_diff(base) > 10_000_000 {
+                (pts_us as i128 - (base as i128 + (self.last_ts_ms as i128) * 1000))
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+            } else {
+                0
+            }
+        });
+        let adjusted = (pts_us as i128) - (offset as i128) - (base as i128);
+        adjusted.max(0) as u64 / 1000
+    }
+
     fn write_bytes(&mut self, data: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all(data)
+        let Some(file) = self.file.as_mut() else {
+            return Err("MKV file handle closed".to_string());
+        };
+        file.write_all(data)
             .map_err(|e| format!("MKV write error: {e}"))?;
         self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
         Ok(())
@@ -424,27 +641,43 @@ impl MediaRecorder {
         size_bytes[0] = 0x01 | (size_bytes[0] & 0x7F);
 
         let end_pos = self.bytes_written;
-        self.file
-            .seek(SeekFrom::Start(self.segment_size_pos))
+        let Some(file) = self.file.as_mut() else {
+            return Err("MKV file handle closed".to_string());
+        };
+        file.seek(SeekFrom::Start(self.segment_size_pos))
             .map_err(|e| format!("MKV seek error: {e}"))?;
-        self.file
-            .write_all(&size_bytes)
+        file.write_all(&size_bytes)
             .map_err(|e| format!("MKV patch segment size error: {e}"))?;
 
         if let Some(dur_pos) = self.duration_pos {
             let dur_ms = self.last_ts_ms as f64;
-            self.file
-                .seek(SeekFrom::Start(dur_pos))
+            file.seek(SeekFrom::Start(dur_pos))
                 .map_err(|e| format!("MKV seek duration error: {e}"))?;
-            self.file
-                .write_all(&dur_ms.to_be_bytes())
+            file.write_all(&dur_ms.to_be_bytes())
                 .map_err(|e| format!("MKV patch duration error: {e}"))?;
         }
 
-        self.file
-            .seek(SeekFrom::Start(end_pos))
+        file.seek(SeekFrom::Start(end_pos))
             .map_err(|e| format!("MKV seek end error: {e}"))?;
         Ok(())
+    }
+}
+
+impl Drop for MediaRecorder {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if self.header_written && self.video_frames > 0 && self.write_error.is_none() {
+            let _ = self.flush_cluster();
+            let _ = self.patch_segment_and_duration();
+            if let Some(mut f) = self.file.take() {
+                let _ = f.flush();
+            }
+        } else if !self.header_written {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -581,7 +814,33 @@ fn push_master_elem(out: &mut Vec<u8>, id: &[u8], body: &[u8]) {
 ///
 /// Writes a standard PNG file using zlib-stored DEFLATE blocks (`CMF=0x78, FLG=0x01`),
 /// Adler-32 trailer, and IEEE CRC-32 checksums on every chunk.
+#[allow(dead_code)]
 pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = File::create(path)
+        .map_err(|e| format!("Failed to create PNG {}: {e}", path.display()))?;
+    write_rgba_png_to_file(file, width, height, rgba)
+}
+
+/// Saves an RGBA8 PNG screenshot to a guaranteed-unique path in `dir` (`{stem}.png`, `{stem}_1.png`, ...).
+pub fn save_rgba_png_unique(
+    dir: &Path,
+    stem: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<PathBuf, String> {
+    let (path, file) = create_unique_file(dir, stem, "png")?;
+    if let Err(err) = write_rgba_png_to_file(file, width, height, rgba) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(path)
+}
+
+fn write_rgba_png_to_file(file: File, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("PNG dimensions must be non-zero".to_string());
     }
@@ -598,10 +857,6 @@ pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resul
         ));
     }
 
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
     // Build unfiltered scanlines (filter byte 0x00 per row).
     let raw_len = (row_bytes + 1) * (height as usize);
     let mut raw = Vec::with_capacity(raw_len);
@@ -612,9 +867,6 @@ pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resul
     }
 
     let zlib_data = wrap_zlib_stored(&raw);
-
-    let file = File::create(path)
-        .map_err(|e| format!("Failed to create PNG {}: {e}", path.display()))?;
     let mut w = BufWriter::new(file);
 
     // PNG signature
@@ -834,5 +1086,164 @@ mod tests {
         }
         assert!(saw_ihdr && saw_idat && saw_iend);
         assert_eq!(off, bytes.len());
+    }
+
+    #[test]
+    fn hevc_expected_codec_waits_for_config_and_writes_hvcc() {
+        let dir = test_tmp_dir();
+        let stem = "rec_hevc_wait";
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.mkv")));
+
+        let mut rec = MediaRecorder::start_unique(
+            &dir,
+            stem,
+            1280,
+            720,
+            30,
+            VideoCodec::H264,
+            Some(VideoCodec::Hevc),
+            None,
+        )
+        .expect("start unique recorder");
+        assert!(!rec.codec_confirmed());
+
+        // Old H.264 IDR must be ignored while waiting for HEVC config.
+        let h264_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9,
+            0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        rec.push_video_annexb(&h264_idr, true, 100_000);
+        assert!(!rec.header_written());
+        assert_eq!(
+            rec.on_video_config(VideoCodec::H264, 1280, 720, 30, &h264_idr),
+            VideoConfigOutcome::IgnoredWaitingExpected
+        );
+
+        // Synthetic HEVC VPS (32 -> 0x40), SPS (33 -> 0x42), PPS (34 -> 0x44), IDR_W_RADL (19 -> 0x26).
+        let hevc_csd = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+            0, 0, 0, 1, 0x44, 0x01, 0xC0, 0xF3,
+        ];
+        let hevc_idr = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x08];
+        assert_eq!(
+            rec.on_video_config(VideoCodec::Hevc, 1920, 1080, 60, &hevc_csd),
+            VideoConfigOutcome::Accepted
+        );
+        assert!(rec.codec_confirmed());
+        rec.push_video_annexb(&hevc_idr, true, 200_000);
+        assert!(rec.header_written());
+
+        let summary = rec.finish().expect("finish hevc recorder");
+        assert_eq!(summary.video_frames, 1);
+        let bytes = std::fs::read(&summary.path).expect("read hevc mkv");
+        let _ = std::fs::remove_file(&summary.path);
+        assert!(bytes.windows(16).any(|w| w == b"V_MPEGH/ISO/HEVC"));
+        assert!(!bytes.windows(15).any(|w| w == b"V_MPEG4/ISO/AVC"));
+    }
+
+    #[test]
+    fn codec_change_mid_recording_signals_split() {
+        let dir = test_tmp_dir();
+        let stem = "rec_split";
+        let mut rec = MediaRecorder::start_unique(
+            &dir,
+            stem,
+            640,
+            360,
+            30,
+            VideoCodec::H264,
+            None,
+            None,
+        )
+        .expect("start");
+        let h264_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9,
+            0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        rec.push_video_annexb(&h264_idr, true, 100_000);
+        assert_eq!(
+            rec.on_video_config(VideoCodec::Hevc, 640, 360, 30, &[]),
+            VideoConfigOutcome::CodecChangedNeedsSplit
+        );
+        let summary = rec.finish().expect("finish");
+        let _ = std::fs::remove_file(&summary.path);
+    }
+
+    #[test]
+    fn empty_recording_deletes_file_and_returns_error() {
+        let dir = test_tmp_dir();
+        let stem = "rec_empty_test";
+        let path = dir.join(format!("{stem}.mkv"));
+        let _ = std::fs::remove_file(&path);
+
+        let rec = MediaRecorder::start_unique(
+            &dir,
+            stem,
+            640,
+            360,
+            30,
+            VideoCodec::H264,
+            None,
+            Some(AudioCodec::Opus),
+        )
+        .expect("start");
+        let created_path = rec.path().to_path_buf();
+        assert!(created_path.exists());
+        let err = rec.finish().expect_err("empty recording must fail");
+        assert!(err.contains("No video keyframe"));
+        assert!(!created_path.exists(), "empty mkv file must be removed");
+    }
+
+    #[test]
+    fn unique_file_creation_does_not_overwrite_within_same_second() {
+        let dir = test_tmp_dir();
+        let stem = "shot_unique_test";
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.png")));
+        let _ = std::fs::remove_file(dir.join(format!("{stem}_1.png")));
+
+        let rgba1 = [255u8, 0, 0, 255];
+        let rgba2 = [0u8, 255, 0, 255];
+        let p1 = save_rgba_png_unique(&dir, stem, 1, 1, &rgba1).expect("png 1");
+        let p2 = save_rgba_png_unique(&dir, stem, 1, 1, &rgba2).expect("png 2");
+        assert_ne!(p1, p2);
+        let b1 = std::fs::read(&p1).expect("read p1");
+        let b2 = std::fs::read(&p2).expect("read p2");
+        assert_ne!(b1, b2);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn screen_audio_pts_epoch_mismatch_normalizes_without_clamping_to_zero() {
+        let dir = test_tmp_dir();
+        let stem = "rec_pts_norm";
+        let mut rec = MediaRecorder::start_unique(
+            &dir,
+            stem,
+            640,
+            360,
+            30,
+            VideoCodec::H264,
+            None,
+            Some(AudioCodec::Opus),
+        )
+        .expect("start");
+        let idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9,
+            0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        // Video PTS at 1 hour uptime; audio PTS starting near 0.
+        rec.push_video_annexb(&idr, true, 3_600_000_000);
+        rec.push_audio(&[0xFC, 0xFF, 0xFE], 10_000);
+        rec.push_audio(&[0xFC, 0xFF, 0xFD], 20_000);
+        rec.push_audio(&[0xFC, 0xFF, 0xFC], 50_000);
+        assert_eq!(rec.last_ts_ms, 40);
+        let summary = rec.finish().expect("finish");
+        assert_eq!(summary.audio_frames, 3);
+        let _ = std::fs::remove_file(&summary.path);
     }
 }

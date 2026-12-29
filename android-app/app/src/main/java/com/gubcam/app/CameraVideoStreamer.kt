@@ -1055,7 +1055,7 @@ class CameraVideoStreamer(
 
     private fun drainEncoderLoop(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
-        var wasConnected = false
+        var lastConnGen = -1L
         var configSentForConn = false
         var framesSentTotal = 0L
         var windowFrames = 0
@@ -1064,7 +1064,8 @@ class CameraVideoStreamer(
 
         while (running.get() && encodingActive.get()) {
             val connected = NativeBridge.isConnected()
-            if (connected && !wasConnected) {
+            val connGen = if (connected) NativeBridge.sessionGeneration() else -1L
+            if (connected && connGen != lastConnGen) {
                 configSentForConn = false
                 val csd = cachedCsd
                 if (csd != null && csd.isNotEmpty()) {
@@ -1078,10 +1079,10 @@ class CameraVideoStreamer(
                     )
                 }
                 requestSyncFrame(codec)
-            } else if (!connected && wasConnected) {
+            } else if (!connected && lastConnGen != -1L) {
                 configSentForConn = false
             }
-            wasConnected = connected
+            lastConnGen = connGen
 
             if (connected && NativeBridge.takeKeyframeRequest()) {
                 requestSyncFrame(codec)

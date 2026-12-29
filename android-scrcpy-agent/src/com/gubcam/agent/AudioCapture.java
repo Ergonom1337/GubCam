@@ -22,13 +22,15 @@ final class AudioCapture {
     private static final int FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2;
     private static final int SOURCE_REMOTE_SUBMIX = 8;
 
+    private final long sessionStartNs;
     private final OutputStream out;
     private final Object writeLock;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private AudioRecord recorder;
     private int audioSeq = 1;
 
-    AudioCapture(OutputStream out, Object writeLock) {
+    AudioCapture(long sessionStartNs, OutputStream out, Object writeLock) {
+        this.sessionStartNs = sessionStartNs;
         this.out = out;
         this.writeLock = writeLock;
     }
@@ -62,14 +64,13 @@ final class AudioCapture {
 
             recorder.startRecording();
             byte[] pcmBuf = new byte[FRAME_BYTES];
-            long startNs = System.nanoTime();
 
             while (running.get()) {
                 int read = recorder.read(pcmBuf, 0, FRAME_BYTES);
                 if (read <= 0) {
                     continue;
                 }
-                long ptsUs = (System.nanoTime() - startNs) / 1000L;
+                long ptsUs = Math.max(0L, (System.nanoTime() - sessionStartNs) / 1000L);
                 short peak = ProtoCodec.computePeakDbfsX100(pcmBuf, read);
                 byte[] payload = ProtoCodec.encodeAudioFrame(ptsUs, 0, 0, peak, pcmBuf, read);
                 synchronized (writeLock) {

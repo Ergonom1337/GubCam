@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 
 !define APP_NAME "GubCam"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "0.1.1"
 !endif
 !define APP_PUBLISHER "GubCam Developers"
 !define APP_EXE "GubCam.exe"

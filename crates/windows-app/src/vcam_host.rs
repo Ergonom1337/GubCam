@@ -350,6 +350,14 @@ impl VCamHostBridge {
         }
     }
 
+    /// Disables Virtual Camera and drops the SHM ring handle so `vcam_ring.shm` is not
+    /// held open by `GubCam.exe` while the elevated uninstaller runs.
+    pub fn prepare_for_uninstall(&mut self) {
+        self.shutdown();
+        self.simulated_consumer_held = false;
+        self.producer = None;
+    }
+
     /// Re-probes OS support, HKLM CLSID registration, and switches the shared-memory ring
     /// producer to the newly registered `%ProgramData%\GubCam\ipc\vcam_ring.shm` path when it
     /// differs from the pre-install fallback path.
@@ -395,13 +403,31 @@ impl VCamHostBridge {
 
 /// Spawns an elevated (`runas` UAC) PowerShell helper on a background thread to register
 /// `windows_vcam.dll` and prepare `%ProgramData%\GubCam\ipc\vcam_ring.shm`.
-/// Sends `AppEvent::VCamInstallFinished` back to the UI event loop when done.
+/// Sends `AppEvent::VCamOpFinished` back to the UI event loop when done.
 pub fn spawn_vcam_installer(proxy: winit::event_loop::EventLoopProxy<crate::net::AppEvent>) {
     let _ = std::thread::Builder::new()
         .name("gubcam-vcam-install".to_string())
         .spawn(move || {
             let outcome = run_vcam_installer_elevated();
-            let _ = proxy.send_event(crate::net::AppEvent::VCamInstallFinished(outcome));
+            let _ = proxy.send_event(crate::net::AppEvent::VCamOpFinished {
+                op: crate::net::VCamOpKind::Install,
+                outcome,
+            });
+        });
+}
+
+/// Spawns an elevated (`runas` UAC) PowerShell helper on a background thread to unregister
+/// `windows_vcam.dll` and clean up HKLM keys and `vcam_ring.shm`. Keeps `windows_vcam.dll`
+/// on disk so the user can reinstall from Settings at any time.
+pub fn spawn_vcam_uninstaller(proxy: winit::event_loop::EventLoopProxy<crate::net::AppEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("gubcam-vcam-uninstall".to_string())
+        .spawn(move || {
+            let outcome = run_vcam_uninstaller_elevated();
+            let _ = proxy.send_event(crate::net::AppEvent::VCamOpFinished {
+                op: crate::net::VCamOpKind::Uninstall,
+                outcome,
+            });
         });
 }
 
@@ -421,18 +447,26 @@ fn find_vcam_dll_path() -> Option<PathBuf> {
         .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
 }
 
-fn find_install_vcam_script_path() -> Option<PathBuf> {
+fn find_vcam_script_path(name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("scripts").join("install_vcam.ps1"));
+            candidates.push(dir.join("scripts").join(name));
         }
     }
-    candidates.push(PathBuf::from(r"scripts\install_vcam.ps1"));
+    candidates.push(PathBuf::from("scripts").join(name));
     candidates
         .into_iter()
         .find(|p| p.is_file())
         .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+}
+
+fn find_install_vcam_script_path() -> Option<PathBuf> {
+    find_vcam_script_path("install_vcam.ps1")
+}
+
+fn find_uninstall_vcam_script_path() -> Option<PathBuf> {
+    find_vcam_script_path("uninstall_vcam.ps1")
 }
 
 #[cfg(windows)]
@@ -507,7 +541,7 @@ fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
 
     if sei.hProcess.is_invalid() {
         return if VirtualCameraSession::is_clsid_registered() {
-            VCamInstallOutcome::Installed
+            VCamInstallOutcome::Success
         } else {
             VCamInstallOutcome::Failed("Elevated helper exited without process handle".to_string())
         };
@@ -523,7 +557,87 @@ fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
     }
 
     if exit_code == 0 && VirtualCameraSession::is_clsid_registered() {
-        VCamInstallOutcome::Installed
+        VCamInstallOutcome::Success
+    } else {
+        VCamInstallOutcome::Failed(format!("exit code {exit_code}"))
+    }
+}
+
+#[cfg(windows)]
+fn run_vcam_uninstaller_elevated() -> crate::net::VCamInstallOutcome {
+    use crate::net::VCamInstallOutcome;
+    use windows::core::{PCWSTR, w};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let ps_args = if let Some(script_path) = find_uninstall_vcam_script_path() {
+        let script_str = strip_extended_prefix(&script_path);
+        format!("-NoProfile -ExecutionPolicy Bypass -File \"{script_str}\" -Force")
+    } else {
+        let dll_fallback = find_vcam_dll_path()
+            .map(|p| strip_extended_prefix(&p).replace('\'', "''"))
+            .unwrap_or_default();
+        let inline = format!(
+            "$ErrorActionPreference='Stop'; \
+             $clsid='{{D8B5E7A1-4C3F-4E9A-9B2D-7F1C6A8E5D01}}'; \
+             $dll='{dll_fallback}'; \
+             $ring=Join-Path $env:ProgramData 'GubCam\\ipc\\vcam_ring.shm'; \
+             if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\VCam') {{ \
+               $p=Get-ItemProperty 'HKLM:\\SOFTWARE\\GubCam\\VCam'; \
+               if ($p.PSObject.Properties.Name -contains 'DllPath' -and -not [string]::IsNullOrWhiteSpace($p.DllPath)) {{ $dll=[string]$p.DllPath }}; \
+               if ($p.PSObject.Properties.Name -contains 'RingPath' -and -not [string]::IsNullOrWhiteSpace($p.RingPath)) {{ $ring=[string]$p.RingPath }} \
+             }}; \
+             if (-not [string]::IsNullOrWhiteSpace($dll) -and (Test-Path $dll -PathType Leaf)) {{ & regsvr32.exe /u /s $dll | Out-Null }}; \
+             if (Test-Path \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\") {{ Remove-Item \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\" -Recurse -Force }}; \
+             if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\VCam') {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Recurse -Force }}; \
+             if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\Installer') {{ New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\Installer' -Name 'VCamInstalled' -Value 0 -PropertyType DWord -Force | Out-Null }}; \
+             if ((Test-Path 'HKLM:\\SOFTWARE\\GubCam') -and @(Get-ChildItem 'HKLM:\\SOFTWARE\\GubCam' -ErrorAction SilentlyContinue).Count -eq 0 -and (Get-Item 'HKLM:\\SOFTWARE\\GubCam').ValueCount -eq 0) {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam' -Force }}; \
+             if (-not [string]::IsNullOrWhiteSpace($ring) -and (Test-Path $ring -PathType Leaf)) {{ Remove-Item $ring -Force -ErrorAction SilentlyContinue }}"
+        );
+        format!("-NoProfile -ExecutionPolicy Bypass -Command \"{inline}\"")
+    };
+
+    let params_wide: Vec<u16> = ps_args.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: w!("powershell.exe"),
+        lpParameters: PCWSTR(params_wide.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if let Err(err) = ok {
+        let last = unsafe { GetLastError() };
+        if last == ERROR_CANCELLED {
+            return VCamInstallOutcome::Cancelled;
+        }
+        return VCamInstallOutcome::Failed(format!("{err}"));
+    }
+
+    if sei.hProcess.is_invalid() {
+        return if !VirtualCameraSession::is_clsid_registered() {
+            VCamInstallOutcome::Success
+        } else {
+            VCamInstallOutcome::Failed("Elevated helper exited without process handle".to_string())
+        };
+    }
+
+    unsafe {
+        let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+    }
+    let mut exit_code: u32 = 1;
+    let _ = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+    unsafe {
+        let _ = CloseHandle(sei.hProcess);
+    }
+
+    if exit_code == 0 && !VirtualCameraSession::is_clsid_registered() {
+        VCamInstallOutcome::Success
     } else {
         VCamInstallOutcome::Failed(format!("exit code {exit_code}"))
     }
@@ -531,6 +645,11 @@ fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
 
 #[cfg(not(windows))]
 fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
+    crate::net::VCamInstallOutcome::Failed("Unsupported platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn run_vcam_uninstaller_elevated() -> crate::net::VCamInstallOutcome {
     crate::net::VCamInstallOutcome::Failed("Unsupported platform".to_string())
 }
 

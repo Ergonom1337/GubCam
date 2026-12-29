@@ -157,7 +157,7 @@ class AudioMicStreamer(
         var configSentForConn = false
         var framesSent = 0L
         var lastStatsNs = SystemClock.elapsedRealtimeNanos()
-        var lastPeakDbfs = -96f
+        var windowPeakDbfs = -96f
         var partialFilled = 0
 
         try {
@@ -260,7 +260,7 @@ class AudioMicStreamer(
                 val remoteMuted = if (connected) NativeBridge.isRemoteMuted() else false
                 val effectiveMuted = localMuted || remoteMuted
 
-                if (connected && configSentForConn) {
+                val framePeakDbfs = if (connected && configSentForConn) {
                     val sent = NativeBridge.sendAudioPcmDirect(
                         buffer = targetBuf,
                         offset = 0,
@@ -273,19 +273,26 @@ class AudioMicStreamer(
                     } else {
                         configSentForConn = false
                     }
-                    lastPeakDbfs = NativeBridge.getLastMicPeakDbfsX100() / 100f
+                    if (effectiveMuted) -96f else NativeBridge.getLastMicPeakDbfsX100() / 100f
                 } else {
-                    lastPeakDbfs = computePeakDbfs(targetBuf, readBytes)
+                    if (effectiveMuted) -96f else computePeakDbfs(targetBuf, readBytes)
+                }
+                if (effectiveMuted) {
+                    windowPeakDbfs = -96f
+                } else if (framePeakDbfs > windowPeakDbfs) {
+                    windowPeakDbfs = framePeakDbfs
                 }
 
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 if (nowNs - lastStatsNs >= STATS_INTERVAL_NS) {
                     lastStatsNs = nowNs
+                    val reportedPeak = windowPeakDbfs
+                    windowPeakDbfs = -96f
                     onStats(
                         AudioStats(
                             connected = NativeBridge.isConnected(),
                             framesSent = framesSent,
-                            peakDbfs = lastPeakDbfs,
+                            peakDbfs = reportedPeak,
                             localMuted = localMuted,
                             remoteMuted = remoteMuted,
                             useOpus = useOpus,
@@ -401,6 +408,6 @@ class AudioMicStreamer(
         const val DEFAULT_OPUS_BITRATE_BPS = 64_000
         private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-        private const val STATS_INTERVAL_NS = 60_000_000L
+        private const val STATS_INTERVAL_NS = 40_000_000L
     }
 }

@@ -192,6 +192,18 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_isConnected<'caller>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_gubcam_app_NativeBridge_sessionGeneration<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> jni::errors::Result<jlong> {
+            Ok(global_session().session_generation() as jlong)
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendAudioConfig<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -254,6 +266,47 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendAudioPcmDirect<'call
             let pts = pts_us.max(0) as u64;
             let ok = global_session()
                 .send_audio_pcm_s16(pcm_bytes, pts, muted)
+                .is_ok();
+            Ok(if ok { JNI_TRUE } else { JNI_FALSE })
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendSystemAudioPcmDirect<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    buffer: JByteBuffer<'caller>,
+    offset: jint,
+    len: jint,
+    pts_us: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            if offset < 0 || len <= 0 {
+                return Ok(JNI_FALSE);
+            }
+            let base_ptr = env.get_direct_buffer_address(&buffer)?;
+            if base_ptr.is_null() {
+                return Ok(JNI_FALSE);
+            }
+            let capacity = env.get_direct_buffer_capacity(&buffer)?;
+            let offset_usize = offset as usize;
+            let len_usize = len as usize;
+            let Some(end) = offset_usize.checked_add(len_usize) else {
+                return Ok(JNI_FALSE);
+            };
+            if end > capacity {
+                return Ok(JNI_FALSE);
+            }
+
+            // Safety: `base_ptr` is a valid non-null direct ByteBuffer address of
+            // length `capacity`, and `offset + len <= capacity` was verified without overflow.
+            let pcm_bytes =
+                unsafe { std::slice::from_raw_parts(base_ptr.add(offset_usize), len_usize) };
+            let pts = pts_us.max(0) as u64;
+            let ok = global_session()
+                .send_system_audio_pcm_s16(pcm_bytes, pts)
                 .is_ok();
             Ok(if ok { JNI_TRUE } else { JNI_FALSE })
         })

@@ -49,9 +49,9 @@ use crate::multi_device::DeviceRegistry;
 use crate::net::{
     spawn_audio_loopback_sender, spawn_loopback_sender, spawn_network_runtime, AppEvent,
     AtomicVuMeter, ConnectionState, LatestFrameSlot, NetCommand, SharedDspState, TrayCommand,
-    VCamInstallOutcome, DEFAULT_LISTEN_PORT,
+    VCamInstallOutcome, VCamOpKind,
 };
-use crate::recorder::{resolve_captures_dir_with_custom, save_rgba_png};
+use crate::recorder::{resolve_captures_dir_with_custom, save_rgba_png_unique};
 use crate::renderer::{
     choose_preferred_alpha_mode, choose_preferred_surface_format, ColorGradeParams, VideoRenderer,
 };
@@ -334,7 +334,8 @@ pub struct GubCamApp {
     vcam: VCamHostBridge,
     vcam_dispatch_needed: bool,
     vcam_install_prompt_open: bool,
-    vcam_installing: bool,
+    vcam_prompt_dont_show_again: bool,
+    vcam_op_in_progress: Option<VCamOpKind>,
 
     // Stage 7 Camera, Color Grading, LUT, Recording, Telemetry, Hotkeys & Multi-device state
     grade: ColorGradeParams,
@@ -419,7 +420,8 @@ impl GubCamApp {
 
         audio_out.set_screen_mirror_active(initial_mode == OperatingMode::ScreenMirror);
         audio_out.set_screen_audio_to_speakers(settings.screen_audio_to_speakers);
-        let mut m3e = M3EState::new(initial_mode, config.listen_port);
+        let listen_port = config.listen_port;
+        let mut m3e = M3EState::new(initial_mode, listen_port);
         m3e.lang_pref = settings.lang_pref;
         m3e.lang = settings.lang_pref.resolve();
         m3e.close_to_tray = settings.close_to_tray;
@@ -564,7 +566,8 @@ impl GubCamApp {
             vcam,
             vcam_dispatch_needed: false,
             vcam_install_prompt_open,
-            vcam_installing: false,
+            vcam_prompt_dont_show_again: false,
+            vcam_op_in_progress: None,
             grade: ColorGradeParams::default(),
             selected_lut_preset: LutPreset::None,
             custom_luts,
@@ -580,6 +583,12 @@ impl GubCamApp {
                 settings.video_height,
                 settings.video_fps,
                 settings.video_bitrate_kbps,
+                if host_supports_hevc {
+                    settings.video_codec
+                } else {
+                    VideoCodec::H264
+                },
+                settings.thermal_guard_enabled,
             ),
             show_telemetry_hud: settings.show_telemetry_hud,
             recording_active: false,
@@ -612,9 +621,9 @@ impl GubCamApp {
             settings,
             conn_state: ConnectionState::Listening,
             device_name: "None".to_string(),
-            transport_label: format!("TCP :{}", DEFAULT_LISTEN_PORT),
+            transport_label: format!("TCP :{listen_port}"),
             decoder_backend: "OpenH264 (CPU)".to_string(),
-            status_detail: format!("Listening on 0.0.0.0:{}", DEFAULT_LISTEN_PORT),
+            status_detail: format!("Listening on 0.0.0.0:{listen_port}"),
             frame_count: 0,
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
@@ -1575,11 +1584,25 @@ impl GubCamApp {
         if self.recording_active {
             let _ = self.net_tx.try_send(NetCommand::StopRecording);
         } else {
+            let s = strings(self.m3e.lang);
+            if self.operating_mode == OperatingMode::AudioOnly {
+                self.show_toast(s.toast_rec_audio_only);
+                return;
+            }
+            if !matches!(
+                self.conn_state,
+                ConnectionState::Connected | ConnectionState::Streaming
+            ) {
+                self.show_toast(s.toast_rec_empty);
+                return;
+            }
+            let mut expected_codec = None;
             if let Some(rec_codec) = self.recording_codec {
                 let can_use = rec_codec == VideoCodec::H264 || self.host_supports_hevc;
                 if can_use && rec_codec != self.video_codec {
                     self.pre_record_stream_codec = Some(self.video_codec);
                     self.video_codec = rec_codec;
+                    expected_codec = Some(rec_codec);
                     let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
                         CameraControlCmd::SetStreamFormat {
                             width: self.video_width,
@@ -1606,12 +1629,14 @@ impl GubCamApp {
                 &self.config.data_dir,
                 self.settings.captures_dir.as_deref(),
             );
-            let path = dir.join(format!("GubCam_{}.mkv", Self::format_capture_timestamp()));
+            let stem = format!("GubCam_{}", Self::format_capture_timestamp());
             let _ = self.net_tx.try_send(NetCommand::StartRecording {
-                path,
+                dir,
+                stem,
                 width: vid_w.min(u16::MAX as u32) as u16,
                 height: vid_h.min(u16::MAX as u32) as u16,
                 fps,
+                expected_codec,
             });
         }
     }
@@ -1628,9 +1653,9 @@ impl GubCamApp {
                     &self.config.data_dir,
                     self.settings.captures_dir.as_deref(),
                 );
-                let path = dir.join(format!("GubCam_{}.png", Self::format_capture_timestamp()));
-                match save_rgba_png(&path, w, h, &rgba) {
-                    Ok(()) => {
+                let stem = format!("GubCam_{}", Self::format_capture_timestamp());
+                match save_rgba_png_unique(&dir, &stem, w, h, &rgba) {
+                    Ok(path) => {
                         tracing::info!(path = %path.display(), w, h, "Screenshot saved");
                         let msg = strings(self.m3e.lang).toast_shot_saved;
                         self.show_toast(msg);
@@ -1708,7 +1733,9 @@ impl GubCamApp {
         let vcam_frames = self.vcam.published_frames();
         let vcam_os_supported = self.vcam.os_supported;
         let vcam_install_prompt_open = self.vcam_install_prompt_open;
-        let vcam_installing = self.vcam_installing;
+        let mut vcam_prompt_dont_show_again = self.vcam_prompt_dont_show_again;
+        let vcam_installing = self.vcam_op_in_progress == Some(VCamOpKind::Install);
+        let vcam_uninstalling = self.vcam_op_in_progress == Some(VCamOpKind::Uninstall);
         let vcam_clsid_registered = self.vcam.clsid_registered;
         let vcam_last_error = self.vcam.last_error.clone();
         let vcam_sim_consumer = self.vcam.simulate_consumer;
@@ -1917,6 +1944,7 @@ impl GubCamApp {
             vcam_os_supported,
             vcam_clsid_registered,
             vcam_installing,
+            vcam_uninstalling,
             vcam_last_error: vcam_last_error.as_deref(),
             cf_open,
             cf_always_on_top,
@@ -2770,7 +2798,7 @@ impl GubCamApp {
                                         }
                                     }
                                     badge_text.push_str(&format!(
-                                        " · {:.0} {}",
+                                        " · RTT {:.0} {}",
                                         telemetry.rtt_ms, s.audio_ms_unit
                                     ));
                                     if let Some(bat) = telemetry.battery_pct {
@@ -3188,6 +3216,7 @@ impl GubCamApp {
             drawer_actions.open_log_file |= d_res.open_log_file;
             drawer_actions.copy_log_file |= d_res.copy_log_file;
             drawer_actions.install_vcam |= d_res.install_vcam;
+            drawer_actions.uninstall_vcam |= d_res.uninstall_vcam;
 
             // 5. Unified Connect / QR Pairing Modal overlay
             let modal_res = draw_qr_pairing_modal(ui.ctx(), root_rect, m3e_ref);
@@ -3198,7 +3227,13 @@ impl GubCamApp {
 
             // 5.5 Virtual Camera Install Prompt Modal (when skipped in installer)
             if vcam_install_prompt_open {
-                let vm_res = draw_vcam_install_modal(ui.ctx(), root_rect, m3e_ref, vcam_installing);
+                let vm_res = draw_vcam_install_modal(
+                    ui.ctx(),
+                    root_rect,
+                    m3e_ref,
+                    vcam_installing,
+                    &mut vcam_prompt_dont_show_again,
+                );
                 vcam_modal_actions.install |= vm_res.install;
                 vcam_modal_actions.dismiss |= vm_res.dismiss;
             }
@@ -3767,6 +3802,8 @@ impl GubCamApp {
             self.settings.video_bitrate_kbps = br;
             self.settings.video_codec = codec;
             self.settings.save(&self.config.data_dir);
+            self.thermal_guard
+                .set_target_profile(w, h, fps, br, codec);
             let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
                 CameraControlCmd::SetStreamFormat {
                     width: w,
@@ -4125,19 +4162,30 @@ impl GubCamApp {
             request_ui_redraw = true;
         }
         if drawer_actions.install_vcam || vcam_modal_actions.install {
-            if !self.vcam_installing {
-                self.vcam_installing = true;
+            if self.vcam_op_in_progress.is_none() {
+                self.vcam_op_in_progress = Some(VCamOpKind::Install);
                 crate::vcam_host::spawn_vcam_installer(self.proxy.clone());
                 request_ui_redraw = true;
             }
         }
-        if vcam_modal_actions.dismiss && !self.vcam_installing {
-            self.vcam_install_prompt_open = false;
-            self.settings.vcam_install_prompt_dismissed = true;
+        if drawer_actions.uninstall_vcam && self.vcam_op_in_progress.is_none() {
+            self.vcam_op_in_progress = Some(VCamOpKind::Uninstall);
+            self.vcam.prepare_for_uninstall();
+            self.settings.vcam_enabled = false;
             self.settings.save(&self.config.data_dir);
+            crate::vcam_host::spawn_vcam_uninstaller(self.proxy.clone());
+            request_ui_redraw = true;
+        }
+        if vcam_modal_actions.dismiss && self.vcam_op_in_progress.is_none() {
+            self.vcam_install_prompt_open = false;
+            if vcam_prompt_dont_show_again {
+                self.settings.vcam_install_prompt_dismissed = true;
+                self.settings.save(&self.config.data_dir);
+            }
             request_ui_redraw = true;
         }
 
+        self.vcam_prompt_dont_show_again = vcam_prompt_dont_show_again;
         self.wireless_adb_addr = wireless_adb_addr;
         self.scrcpy_text_input = scrcpy_text_input;
         self.preview_pointer_down = preview_pointer_down;
@@ -4245,7 +4293,10 @@ impl GubCamApp {
         self.stop_loopback_sender_only();
         self.stop_audio_loopback_sender_only();
         self.stop_scrcpy_loopback_sender_only();
-        let _ = self.net_tx.try_send(NetCommand::DisconnectActive);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if self.net_tx.blocking_send(NetCommand::Shutdown(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
         self.close_clean_feed();
         self.main_win = None;
         self.renderer = None;
@@ -4679,6 +4730,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 self.video_codec = sync.codec;
                 self.zoom_ratio = sync.zoom_ratio;
                 self.torch_enabled = sync.torch_enabled;
+                if self.thermal_guard.level() == ThrottleLevel::Normal {
+                    self.thermal_guard.set_target_profile(
+                        sync.width,
+                        sync.height,
+                        sync.fps,
+                        sync.bitrate_kbps,
+                        sync.codec,
+                    );
+                }
                 if let Some(renderer) = &mut self.renderer {
                     let is_screen = self.operating_mode == OperatingMode::ScreenMirror;
                     renderer.set_sensor_rotation_steps(if is_screen {
@@ -4718,11 +4778,11 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     }
                 }
             }
-            AppEvent::VCamInstallFinished(outcome) => {
-                self.vcam_installing = false;
+            AppEvent::VCamOpFinished { op, outcome } => {
+                self.vcam_op_in_progress = None;
                 let s = strings(self.m3e.lang);
-                match outcome {
-                    VCamInstallOutcome::Installed => {
+                match (op, outcome) {
+                    (VCamOpKind::Install, VCamInstallOutcome::Success) => {
                         self.vcam_install_prompt_open = false;
                         self.settings.vcam_install_prompt_dismissed = true;
                         self.vcam
@@ -4733,12 +4793,31 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         self.vcam_dispatch_needed = true;
                         self.show_toast(s.toast_vcam_installed);
                     }
-                    VCamInstallOutcome::Cancelled => {
+                    (VCamOpKind::Install, VCamInstallOutcome::Cancelled) => {
                         self.show_toast(s.toast_vcam_install_cancelled);
                     }
-                    VCamInstallOutcome::Failed(err) => {
+                    (VCamOpKind::Install, VCamInstallOutcome::Failed(err)) => {
                         tracing::error!(error = %err, "Elevated VCam registration failed");
                         self.show_toast(format!("{}: {err}", s.toast_vcam_install_failed));
+                    }
+                    (VCamOpKind::Uninstall, VCamInstallOutcome::Success) => {
+                        self.vcam
+                            .refresh_registration(self.config.portable, &self.config.data_dir);
+                        self.settings.vcam_enabled = false;
+                        self.settings.vcam_install_prompt_dismissed = true;
+                        self.settings.save(&self.config.data_dir);
+                        self.show_toast(s.toast_vcam_uninstalled);
+                    }
+                    (VCamOpKind::Uninstall, VCamInstallOutcome::Cancelled) => {
+                        self.vcam
+                            .refresh_registration(self.config.portable, &self.config.data_dir);
+                        self.show_toast(s.toast_vcam_uninstall_cancelled);
+                    }
+                    (VCamOpKind::Uninstall, VCamInstallOutcome::Failed(err)) => {
+                        self.vcam
+                            .refresh_registration(self.config.portable, &self.config.data_dir);
+                        tracing::error!(error = %err, "Elevated VCam unregistration failed");
+                        self.show_toast(format!("{}: {err}", s.toast_vcam_uninstall_failed));
                     }
                 }
                 if let Some(main) = &self.main_win {
@@ -4781,7 +4860,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
             }
             AppEvent::ClockSyncUpdated { rtt_ms, offset_us: _ } => {
                 self.telemetry.rtt_ms = rtt_ms.max(0.0);
-                self.telemetry.e2e_latency_ms = self.telemetry.rtt_ms * 0.5 + 12.0;
                 if !self.is_live_video_streaming() && self.show_telemetry_hud {
                     self.request_main_redraw_paced();
                 }
@@ -4791,6 +4869,7 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 duration_secs,
                 bytes,
                 path,
+                error,
             } => {
                 let was_active = self.recording_active;
                 self.recording_active = active;
@@ -4800,8 +4879,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 let s = strings(self.m3e.lang);
                 if !was_active && active {
                     self.show_toast(s.toast_rec_started);
-                } else if was_active && !active {
-                    if path.is_some() {
+                } else if !active {
+                    if let Some(err) = error {
+                        let msg = if err.contains("No video keyframe") {
+                            s.toast_rec_empty.to_string()
+                        } else {
+                            format!("{}: {err}", s.toast_rec_error)
+                        };
+                        self.show_toast(msg);
+                    } else if was_active && path.is_some() {
                         self.show_toast(s.toast_rec_saved);
                     }
                     if let Some(prev_codec) = self.pre_record_stream_codec.take() {

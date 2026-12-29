@@ -55,6 +55,8 @@ class ScreenProjectionStreamer(
     @Volatile
     private var lastFrameSentMs: Long = 0L
     @Volatile
+    private var streamStartNs: Long = 0L
+    @Volatile
     private var activeHevc: Boolean = false
     @Volatile
     private var curWidth = 0
@@ -150,6 +152,7 @@ class ScreenProjectionStreamer(
             } catch (_: Throwable) {}
         }
 
+        streamStartNs = System.nanoTime()
         lastFrameSentMs = System.currentTimeMillis()
         startVideoPipeline(ew, eh, dpi)
         if (enableInternalAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -326,12 +329,30 @@ class ScreenProjectionStreamer(
 
     private fun drainVideoLoop(enc: MediaCodec, ew: Int, eh: Int) {
         val info = MediaCodec.BufferInfo()
-        val startNs = System.nanoTime()
-        var csdSent = false
+        val startNs = if (streamStartNs > 0L) streamStartNs else System.nanoTime()
+        var csdSentGen = -1L
+        var lastCsd: ByteArray? = null
+        var videoPtsOffsetUs: Long? = null
 
         try {
             while (running.get() && codec === enc) {
-                if (NativeBridge.takeKeyframeRequest()) {
+                val connected = NativeBridge.isConnected()
+                val gen = if (connected) NativeBridge.sessionGeneration() else -1L
+                if (connected && gen != csdSentGen) {
+                    val csd = lastCsd ?: extractCsd(enc.outputFormat)
+                    if (csd.isNotEmpty()) {
+                        lastCsd = csd
+                        if (NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
+                            csdSentGen = gen
+                            try {
+                                enc.setParameters(Bundle().apply {
+                                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                })
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+                if (connected && NativeBridge.takeKeyframeRequest()) {
                     enc.setParameters(Bundle().apply {
                         putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                     })
@@ -342,8 +363,10 @@ class ScreenProjectionStreamer(
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val csd = extractCsd(enc.outputFormat)
                         if (csd.isNotEmpty()) {
-                            NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)
-                            csdSent = true
+                            lastCsd = csd
+                            if (connected && NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
+                                csdSentGen = gen
+                            }
                         }
                     }
                     idx >= 0 -> {
@@ -355,29 +378,41 @@ class ScreenProjectionStreamer(
                                     outBuf.position(info.offset)
                                     outBuf.limit(info.offset + info.size)
                                     outBuf.get(csd)
-                                    NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)
-                                    csdSent = true
+                                    lastCsd = csd
+                                    if (connected && NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
+                                        csdSentGen = gen
+                                    }
                                 } else {
-                                    if (!csdSent) {
-                                        val csd = extractCsd(enc.outputFormat)
+                                    if (connected && csdSentGen != gen) {
+                                        val csd = lastCsd ?: extractCsd(enc.outputFormat)
                                         if (csd.isNotEmpty()) {
-                                            NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)
-                                            csdSent = true
+                                            lastCsd = csd
+                                            if (NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
+                                                csdSentGen = gen
+                                            }
                                         }
                                     }
-                                    val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                    val captureUs = (System.nanoTime() - startNs) / 1000L
-                                    lastFrameSentMs = System.currentTimeMillis()
-                                    NativeBridge.sendVideoFrameDirect(
-                                        outBuf,
-                                        info.offset,
-                                        info.size,
-                                        info.presentationTimeUs,
-                                        captureUs,
-                                        0,
-                                        0,
-                                        isIdr,
-                                    )
+                                    if (connected && csdSentGen == gen) {
+                                        val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                        val captureUs = (System.nanoTime() - startNs) / 1000L
+                                        val offset = videoPtsOffsetUs
+                                            ?: (info.presentationTimeUs - captureUs).also { videoPtsOffsetUs = it }
+                                        val normPtsUs = (info.presentationTimeUs - offset).coerceAtLeast(0L)
+                                        lastFrameSentMs = System.currentTimeMillis()
+                                        val sent = NativeBridge.sendVideoFrameDirect(
+                                            outBuf,
+                                            info.offset,
+                                            info.size,
+                                            normPtsUs,
+                                            captureUs,
+                                            0,
+                                            0,
+                                            isIdr,
+                                        )
+                                        if (!sent) {
+                                            csdSentGen = -1L
+                                        }
+                                    }
                                 }
                             }
                         } finally {
@@ -386,7 +421,10 @@ class ScreenProjectionStreamer(
                     }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get()) {
+                GubCamLogger.w("ScreenProjectionStreamer", "Video loop failed", t)
+            }
         }
     }
 
@@ -418,24 +456,41 @@ class ScreenProjectionStreamer(
                 .setAudioPlaybackCaptureConfig(captureCfg)
                 .build()
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture AudioRecord failed to initialize (state=${rec.state})")
                 rec.release()
                 return
             }
             audioRecord = rec
-            NativeBridge.sendAudioConfig(false, 1, frameSamples, 0)
             rec.startRecording()
+            GubCamLogger.i("ScreenProjectionStreamer", "AudioPlaybackCapture started (48 kHz mono PCM)")
 
             val directBuf = ByteBuffer.allocateDirect(frameBytes)
-            val startNs = System.nanoTime()
+            val startNs = if (streamStartNs > 0L) streamStartNs else System.nanoTime()
+            var configuredGen = -1L
             while (running.get()) {
                 directBuf.clear()
                 val read = rec.read(directBuf, frameBytes)
-                if (read > 0) {
+                val connected = NativeBridge.isConnected()
+                val gen = if (connected) NativeBridge.sessionGeneration() else -1L
+                if (connected && gen != configuredGen) {
+                    if (NativeBridge.sendAudioConfig(false, 1, frameSamples, 0)) {
+                        configuredGen = gen
+                    }
+                }
+                if (read > 0 && connected && gen == configuredGen) {
                     val ptsUs = (System.nanoTime() - startNs) / 1000L
-                    NativeBridge.sendAudioPcmDirect(directBuf, 0, read, ptsUs, false)
+                    val ok = NativeBridge.sendSystemAudioPcmDirect(directBuf, 0, read, ptsUs)
+                    if (!ok) {
+                        configuredGen = -1L
+                    }
+                } else if (read < 0) {
+                    GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture read error: $read")
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get()) {
+                GubCamLogger.w("ScreenProjectionStreamer", "Playback audio loop failed", t)
+            }
         }
     }
 

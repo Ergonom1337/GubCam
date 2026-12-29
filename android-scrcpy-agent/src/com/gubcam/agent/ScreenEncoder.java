@@ -29,6 +29,7 @@ final class ScreenEncoder {
     private final int bitrateBps;
     private final int fps;
     private final boolean useHevc;
+    private final long sessionStartNs;
     private boolean activeHevc = false;
     private final OutputStream out;
     private final Object writeLock;
@@ -45,11 +46,12 @@ final class ScreenEncoder {
     private Object virtualDisplayObj;
     private int videoSeq = 1;
 
-    ScreenEncoder(int maxSize, int bitrateBps, int fps, boolean useHevc, OutputStream out, Object writeLock) {
+    ScreenEncoder(int maxSize, int bitrateBps, int fps, boolean useHevc, long sessionStartNs, OutputStream out, Object writeLock) {
         this.maxSize = maxSize;
         this.bitrateBps = bitrateBps;
         this.fps = fps;
         this.useHevc = useHevc;
+        this.sessionStartNs = sessionStartNs;
         this.out = out;
         this.writeLock = writeLock;
         refreshDisplayInfo();
@@ -268,10 +270,11 @@ final class ScreenEncoder {
                                 }
                             }
                             boolean isIdr = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                            long captureUs = (System.nanoTime() - startMonoNs) / 1000L;
+                            long captureUs = Math.max(0L, (System.nanoTime() - sessionStartNs) / 1000L);
                             // DisplayManager virtual display already emits upright logical pixels -> rotDeg = 0.
+                            // Use the shared session monotonic clock so audio and video share the exact epoch.
                             byte[] payload = ProtoCodec.encodeVideoFrame(
-                                    info.presentationTimeUs,
+                                    captureUs,
                                     captureUs,
                                     0,
                                     0,

@@ -45,17 +45,24 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::audio_wasapi::{enumerate_render_endpoints, AudioEndpointInfo, WasapiAudioOutput};
 use crate::decoder::{create_best_decoder, DecodedFrame, FramePool};
-use crate::recorder::MediaRecorder;
+use crate::recorder::{MediaRecorder, VideoConfigOutcome};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 51740;
 pub const DEFAULT_ADB_FORWARD_PORT: u16 = 51741;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 51742;
 pub const DEFAULT_OPUS_BITRATE_BPS: u32 = 64_000;
 
-/// Outcome reported after attempting elevated registration of `windows_vcam.dll`.
+/// Kind of elevated Virtual Camera COM operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VCamOpKind {
+    Install,
+    Uninstall,
+}
+
+/// Outcome reported after attempting elevated registration/unregistration of `windows_vcam.dll`.
 #[derive(Debug, Clone)]
 pub enum VCamInstallOutcome {
-    Installed,
+    Success,
     Cancelled,
     Failed(String),
 }
@@ -99,7 +106,10 @@ pub enum AppEvent {
     CameraCapabilitiesReceived(CameraCapabilitiesReport),
     CameraStateSynced(CameraStateSync),
     CapturesDirPicked(PathBuf),
-    VCamInstallFinished(VCamInstallOutcome),
+    VCamOpFinished {
+        op: VCamOpKind,
+        outcome: VCamInstallOutcome,
+    },
     #[allow(dead_code)]
     ClockSyncUpdated { rtt_ms: f32, offset_us: i64 },
     RxBitrateUpdated(u32),
@@ -108,6 +118,7 @@ pub enum AppEvent {
         duration_secs: u64,
         bytes: u64,
         path: Option<PathBuf>,
+        error: Option<String>,
     },
     AccessKit(egui_winit::accesskit_winit::Event),
 }
@@ -364,12 +375,15 @@ pub enum NetCommand {
     SendDroppedFiles(Vec<PathBuf>),
     SendCameraControl(CameraControlCmd),
     StartRecording {
-        path: PathBuf,
+        dir: PathBuf,
+        stem: String,
         width: u16,
         height: u16,
         fps: u16,
+        expected_codec: Option<VideoCodec>,
     },
     StopRecording,
+    Shutdown(std::sync::mpsc::SyncSender<()>),
 }
 
 enum SessionControlMsg {
@@ -378,10 +392,12 @@ enum SessionControlMsg {
     AudioControl(AudioControlCmd),
     CameraControl(CameraControlCmd),
     StartRecording {
-        path: PathBuf,
+        dir: PathBuf,
+        stem: String,
         width: u16,
         height: u16,
         fps: u16,
+        expected_codec: Option<VideoCodec>,
     },
     StopRecording,
     ScrcpyTouch(TouchPointerEvent),
@@ -542,24 +558,22 @@ fn push_status(proxy: &EventLoopProxy<AppEvent>, update: StreamStatusUpdate) {
     let _ = proxy.send_event(AppEvent::StatusChanged(update));
 }
 
-/// Runs the server-side `core-proto` v1 handshake and media receive loop.
-///
-/// Uses a dedicated TX task and a dedicated RX loop so `read_frame_async` is NEVER
-/// cancelled mid-frame by `tokio::select!`, eliminating random disconnects and zoom-drag kills.
-/// H.264 decoding runs on a dedicated worker thread fed via a bounded `sync_channel(3)`.
-#[allow(clippy::too_many_arguments)]
-async fn handle_client_session(
+struct HandshakedSession {
+    reader: OwnedReadHalf,
+    writer: OwnedWriteHalf,
+    peer: SocketAddr,
+    client_hello: ClientHello,
+    client_auth: ClientAuth,
+    tx_cipher: Option<TxCipher>,
+    rx_cipher: Option<RxCipher>,
+    encrypted: bool,
+}
+
+/// Completes the server-side `core-proto` v1 handshake without disturbing any active session.
+async fn perform_server_handshake(
     stream: TcpStream,
     peer: SocketAddr,
-    transport_label: &str,
-    frame_slot: LatestFrameSlot,
-    audio_out: Arc<WasapiAudioOutput>,
-    audio_meter: AtomicVuMeter,
-    dsp_state: SharedDspState,
-    proxy: EventLoopProxy<AppEvent>,
-    mut ctrl_rx: mpsc::Receiver<SessionControlMsg>,
-    disconnect_flag: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<HandshakedSession, String> {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
 
@@ -663,10 +677,81 @@ async fn handle_client_session(
     .map_err(|e| format!("ServerAuthAck encode failed: {e}"))?;
     write_frame_enc_async(&mut writer, &ack_frame, &mut tx_cipher).await?;
 
+    Ok(HandshakedSession {
+        reader,
+        writer,
+        peer,
+        client_hello,
+        client_auth,
+        tx_cipher,
+        rx_cipher,
+        encrypted: use_aead,
+    })
+}
+
+/// Runs the server-side `core-proto` v1 handshake and media receive loop.
+#[allow(clippy::too_many_arguments)]
+async fn handle_client_session(
+    stream: TcpStream,
+    peer: SocketAddr,
+    transport_label: &str,
+    frame_slot: LatestFrameSlot,
+    audio_out: Arc<WasapiAudioOutput>,
+    audio_meter: AtomicVuMeter,
+    dsp_state: SharedDspState,
+    proxy: EventLoopProxy<AppEvent>,
+    ctrl_rx: mpsc::Receiver<SessionControlMsg>,
+    disconnect_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let hs = tokio::time::timeout(Duration::from_secs(5), perform_server_handshake(stream, peer))
+        .await
+        .map_err(|_| "Handshake timed out".to_string())??;
+    run_handshaked_session(
+        hs,
+        transport_label,
+        frame_slot,
+        audio_out,
+        audio_meter,
+        dsp_state,
+        proxy,
+        ctrl_rx,
+        disconnect_flag,
+    )
+    .await
+}
+
+/// Runs the media receive/TX loops on an already handshaked session.
+///
+/// Uses a dedicated TX task and a dedicated RX loop so `read_frame_async` is NEVER
+/// cancelled mid-frame by `tokio::select!`, eliminating random disconnects and zoom-drag kills.
+/// H.264 decoding runs on a dedicated worker thread fed via a bounded `sync_channel(4)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_handshaked_session(
+    hs: HandshakedSession,
+    transport_label: &str,
+    frame_slot: LatestFrameSlot,
+    audio_out: Arc<WasapiAudioOutput>,
+    audio_meter: AtomicVuMeter,
+    dsp_state: SharedDspState,
+    proxy: EventLoopProxy<AppEvent>,
+    mut ctrl_rx: mpsc::Receiver<SessionControlMsg>,
+    disconnect_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let HandshakedSession {
+        mut reader,
+        mut writer,
+        peer,
+        client_hello,
+        client_auth,
+        mut tx_cipher,
+        mut rx_cipher,
+        encrypted,
+    } = hs;
+
     tracing::info!(
         device = %client_hello.device_name,
         %peer,
-        encrypted = use_aead,
+        encrypted,
         "Handshake completed"
     );
 
@@ -705,6 +790,7 @@ async fn handle_client_session(
 
     let session_start = Instant::now();
     let active_recorder: Arc<Mutex<Option<MediaRecorder>>> = Arc::new(Mutex::new(None));
+    let active_rec_meta: Arc<Mutex<Option<(PathBuf, String)>>> = Arc::new(Mutex::new(None));
     let cached_csd: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let cached_video_codec: Arc<Mutex<VideoCodec>> = Arc::new(Mutex::new(VideoCodec::H264));
     let last_audio_codec: Arc<Mutex<Option<AudioCodec>>> = Arc::new(Mutex::new(None));
@@ -843,6 +929,7 @@ async fn handle_client_session(
     let tx_disc = disconnect_flag.clone();
     let tx_proxy = proxy.clone();
     let tx_recorder = active_recorder.clone();
+    let tx_rec_meta = active_rec_meta.clone();
     let tx_csd = cached_csd.clone();
     let tx_video_codec = cached_video_codec.clone();
     let tx_audio_codec = last_audio_codec.clone();
@@ -887,6 +974,7 @@ async fn handle_client_session(
                                 duration_secs: rec.duration_secs(),
                                 bytes: rec.bytes_written(),
                                 path: Some(rec.path().to_path_buf()),
+                                error: None,
                             });
                         }
                     }
@@ -932,35 +1020,62 @@ async fn handle_client_session(
                             )
                             .await
                         }
-                        SessionControlMsg::StartRecording { path, width, height, fps } => {
+                        SessionControlMsg::StartRecording {
+                            dir,
+                            stem,
+                            width,
+                            height,
+                            fps,
+                            expected_codec,
+                        } => {
                             let video_codec = tx_video_codec.lock().map(|g| *g).unwrap_or(VideoCodec::H264);
                             let audio_codec = tx_audio_codec.lock().ok().and_then(|g| *g);
                             if let Ok(mut guard) = tx_recorder.lock() {
                                 if let Some(prev) = guard.take() {
                                     let _ = prev.finish();
                                 }
-                                match MediaRecorder::start(&path, width, height, fps, video_codec, audio_codec) {
+                                match MediaRecorder::start_unique(
+                                    &dir,
+                                    &stem,
+                                    width,
+                                    height,
+                                    fps,
+                                    video_codec,
+                                    expected_codec,
+                                    audio_codec,
+                                ) {
                                     Ok(mut rec) => {
-                                        if let Ok(csd_g) = tx_csd.lock() {
-                                            if !csd_g.is_empty() {
-                                                rec.prime_csd_annexb(&csd_g);
+                                        if rec.codec_confirmed() {
+                                            if let Ok(csd_g) = tx_csd.lock() {
+                                                if !csd_g.is_empty() {
+                                                    rec.prime_csd_annexb(&csd_g);
+                                                }
                                             }
+                                        }
+                                        let rec_path = rec.path().to_path_buf();
+                                        if let Ok(mut mg) = tx_rec_meta.lock() {
+                                            *mg = Some((dir, stem));
                                         }
                                         *guard = Some(rec);
                                         let _ = tx_proxy.send_event(AppEvent::RecordingStatusChanged {
                                             active: true,
                                             duration_secs: 0,
                                             bytes: 0,
-                                            path: Some(path),
+                                            path: Some(rec_path),
+                                            error: None,
                                         });
                                     }
                                     Err(err) => {
                                         tracing::warn!(error = %err, "Failed to start recording");
+                                        if let Ok(mut mg) = tx_rec_meta.lock() {
+                                            *mg = None;
+                                        }
                                         let _ = tx_proxy.send_event(AppEvent::RecordingStatusChanged {
                                             active: false,
                                             duration_secs: 0,
                                             bytes: 0,
                                             path: None,
+                                            error: Some(err),
                                         });
                                     }
                                 }
@@ -974,6 +1089,9 @@ async fn handle_client_session(
                             .await
                         }
                         SessionControlMsg::StopRecording => {
+                            if let Ok(mut mg) = tx_rec_meta.lock() {
+                                *mg = None;
+                            }
                             let prev = tx_recorder.lock().ok().and_then(|mut g| g.take());
                             if let Some(rec) = prev {
                                 match rec.finish() {
@@ -983,6 +1101,7 @@ async fn handle_client_session(
                                             duration_secs: summary.duration_secs,
                                             bytes: summary.bytes,
                                             path: Some(summary.path),
+                                            error: None,
                                         });
                                     }
                                     Err(err) => {
@@ -992,6 +1111,7 @@ async fn handle_client_session(
                                             duration_secs: 0,
                                             bytes: 0,
                                             path: None,
+                                            error: Some(err),
                                         });
                                     }
                                 }
@@ -1142,19 +1262,23 @@ async fn handle_client_session(
                             } else {
                                 FileTransferKind::Download
                             };
-                            let read_path = path.clone();
-                            let read_res = tokio::task::spawn_blocking(move || std::fs::read(&read_path))
-                                .await
-                                .map_err(|e| std::io::Error::other(e.to_string()))
-                                .and_then(|r| r);
-                            match read_res {
-                                Ok(bytes) => {
+                            let open_path = path.clone();
+                            let open_res = tokio::task::spawn_blocking(move || {
+                                let file = std::fs::File::open(&open_path)?;
+                                let meta = file.metadata()?;
+                                Ok::<_, std::io::Error>((file, meta.len()))
+                            })
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                            .and_then(|r| r);
+                            match open_res {
+                                Ok((file, total_size)) => {
                                     let transfer_id = ctrl_seq;
                                     ctrl_seq = ctrl_seq.wrapping_add(1);
                                     let start = FileStartPayload {
                                         transfer_id,
                                         kind,
-                                        total_size: bytes.len() as u64,
+                                        total_size,
                                         sha256: [0u8; 32],
                                         filename: filename.clone(),
                                     };
@@ -1172,27 +1296,69 @@ async fn handle_client_session(
                                             ok = write_frame_enc_async(&mut writer, &f, &mut tx_cipher).await.is_ok();
                                         }
                                     }
+                                    let mut offset = 0u64;
                                     if ok {
-                                        for (idx, chunk) in bytes.chunks(FILE_CHUNK_SIZE).enumerate() {
-                                            let cp = FileChunkPayload {
-                                                transfer_id,
-                                                offset: (idx * FILE_CHUNK_SIZE) as u64,
-                                                data: Bytes::copy_from_slice(chunk),
+                                        let mut file_opt = Some(file);
+                                        let mut buf_opt = Some(vec![0u8; FILE_CHUNK_SIZE]);
+                                        loop {
+                                            let Some(mut f_handle) = file_opt.take() else {
+                                                ok = false;
+                                                break;
                                             };
-                                            if let Ok(f) = Frame::new(
-                                                ChannelId::ClipboardFile,
-                                                FrameFlags::NONE,
-                                                MSG_FILE_CHUNK,
-                                                0,
-                                                ctrl_seq,
-                                                cp.encode(),
-                                            ) {
-                                                ctrl_seq = ctrl_seq.wrapping_add(1);
-                                                if write_frame_enc_async(&mut writer, &f, &mut tx_cipher).await.is_err() {
+                                            let Some(mut chunk_buf) = buf_opt.take() else {
+                                                ok = false;
+                                                break;
+                                            };
+                                            let read_step = tokio::task::spawn_blocking(move || {
+                                                use std::io::Read;
+                                                let res = f_handle.read(&mut chunk_buf);
+                                                (f_handle, chunk_buf, res)
+                                            })
+                                            .await;
+                                            let (f_handle, chunk_buf, res) = match read_step {
+                                                Ok(v) => v,
+                                                Err(_) => {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            };
+                                            match res {
+                                                Ok(0) => break,
+                                                Ok(n) => {
+                                                    let cp = FileChunkPayload {
+                                                        transfer_id,
+                                                        offset,
+                                                        data: Bytes::copy_from_slice(&chunk_buf[..n]),
+                                                    };
+                                                    if let Ok(f) = Frame::new(
+                                                        ChannelId::ClipboardFile,
+                                                        FrameFlags::NONE,
+                                                        MSG_FILE_CHUNK,
+                                                        0,
+                                                        ctrl_seq,
+                                                        cp.encode(),
+                                                    ) {
+                                                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                                                        if write_frame_enc_async(&mut writer, &f, &mut tx_cipher).await.is_err() {
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    } else {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                    offset = offset.saturating_add(n as u64);
+                                                    file_opt = Some(f_handle);
+                                                    buf_opt = Some(chunk_buf);
+                                                }
+                                                Err(_) => {
                                                     ok = false;
                                                     break;
                                                 }
                                             }
+                                        }
+                                        if offset != total_size {
+                                            ok = false;
                                         }
                                     }
                                     let fin = FileFinishPayload { transfer_id, ok };
@@ -1208,7 +1374,7 @@ async fn handle_client_session(
                                         let _ = write_frame_enc_async(&mut writer, &f, &mut tx_cipher).await;
                                     }
                                     let status = if ok {
-                                        format!("Sent via Wi-Fi: {filename} ({} B)", bytes.len())
+                                        format!("Sent via Wi-Fi: {filename} ({offset} B)")
                                     } else {
                                         format!("Failed to send: {filename}")
                                     };
@@ -1408,6 +1574,11 @@ async fn handle_client_session(
                                 if let Ok(mut g) = last_audio_codec.lock() {
                                     *g = Some(cfg.codec);
                                 }
+                                if let Ok(mut rec_g) = active_recorder.lock() {
+                                    if let Some(rec) = rec_g.as_mut() {
+                                        rec.set_audio_codec_if_unwritten(Some(cfg.codec));
+                                    }
+                                }
                                 audio_out.clear_buffers();
                                 let _ = proxy.send_event(AppEvent::AudioConfigChanged(cfg));
                             }
@@ -1447,11 +1618,10 @@ async fn handle_client_session(
                             };
                             match decoded_res {
                                 Ok(n) if n > 0 => {
-                                    let local_muted = dsp_state.current().muted;
                                     if dsp_state.is_screen_mirror() {
                                         // Screen Mirror internal system audio: bypass voice RNNoise / Noise Gate
-                                        // and route directly to PC speakers/headphones.
-                                        if af.is_muted() || local_muted {
+                                        // and PC mic mute so muting the microphone never silences phone audio.
+                                        if af.is_muted() {
                                             audio_meter.reset();
                                         } else {
                                             audio_out.push_screen_audio_mono_unit(
@@ -1532,8 +1702,85 @@ async fn handle_client_session(
                     *g = csd_vec.clone();
                 }
                 if let Ok(mut rec_g) = active_recorder.lock() {
+                    let mut split_needed = false;
                     if let Some(rec) = rec_g.as_mut() {
-                        rec.prime_csd_annexb(&csd_vec);
+                        let fps_u16 = (cfg.fps_x100 / 100).max(1);
+                        match rec.on_video_config(cfg.codec, cfg.width, cfg.height, fps_u16, &csd_vec) {
+                            VideoConfigOutcome::Accepted => {}
+                            VideoConfigOutcome::IgnoredWaitingExpected => {
+                                tracing::debug!(
+                                    got_codec = ?cfg.codec,
+                                    "Recorder waiting for expected codec config"
+                                );
+                            }
+                            VideoConfigOutcome::CodecChangedNeedsSplit => {
+                                split_needed = true;
+                            }
+                        }
+                    }
+                    if split_needed {
+                        if let Some(prev) = rec_g.take() {
+                            match prev.finish() {
+                                Ok(summary) => {
+                                    let _ = proxy.send_event(AppEvent::RecordingStatusChanged {
+                                        active: false,
+                                        duration_secs: summary.duration_secs,
+                                        bytes: summary.bytes,
+                                        path: Some(summary.path),
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = proxy.send_event(AppEvent::RecordingStatusChanged {
+                                        active: false,
+                                        duration_secs: 0,
+                                        bytes: 0,
+                                        path: None,
+                                        error: Some(err),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some((dir, stem)) =
+                            active_rec_meta.lock().ok().and_then(|g| g.clone())
+                        {
+                            let split_stem = format!("{stem}_part");
+                            let audio_codec = last_audio_codec.lock().ok().and_then(|g| *g);
+                            let fps_u16 = (cfg.fps_x100 / 100).max(1);
+                            match MediaRecorder::start_unique(
+                                &dir,
+                                &split_stem,
+                                cfg.width,
+                                cfg.height,
+                                fps_u16,
+                                cfg.codec,
+                                Some(cfg.codec),
+                                audio_codec,
+                            ) {
+                                Ok(mut next_rec) => {
+                                    next_rec.prime_csd_annexb(&csd_vec);
+                                    let rec_path = next_rec.path().to_path_buf();
+                                    *rec_g = Some(next_rec);
+                                    let _ = proxy.send_event(AppEvent::RecordingStatusChanged {
+                                        active: true,
+                                        duration_secs: 0,
+                                        bytes: 0,
+                                        path: Some(rec_path),
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Failed to split MKV recording on codec change");
+                                    let _ = proxy.send_event(AppEvent::RecordingStatusChanged {
+                                        active: false,
+                                        duration_secs: 0,
+                                        bytes: 0,
+                                        path: None,
+                                        error: Some(err),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 let _ = decode_tx.send(DecodeJob::Config {
@@ -1623,6 +1870,9 @@ async fn handle_client_session(
     }
 
     let finished_rec = active_recorder.lock().ok().and_then(|mut g| g.take());
+    if let Ok(mut mg) = active_rec_meta.lock() {
+        *mg = None;
+    }
     if let Some(rec) = finished_rec {
         match rec.finish() {
             Ok(summary) => {
@@ -1631,6 +1881,7 @@ async fn handle_client_session(
                     duration_secs: summary.duration_secs,
                     bytes: summary.bytes,
                     path: Some(summary.path),
+                    error: None,
                 });
             }
             Err(err) => {
@@ -1640,6 +1891,7 @@ async fn handle_client_session(
                     duration_secs: 0,
                     bytes: 0,
                     path: None,
+                    error: Some(err),
                 });
             }
         }
@@ -1708,9 +1960,11 @@ pub fn spawn_network_runtime(
 
                 let mut active_ctrl_tx: Option<mpsc::Sender<SessionControlMsg>> = None;
                 let mut active_disconnect = Arc::new(AtomicBool::new(false));
+                let mut active_session_handle: Option<tokio::task::JoinHandle<()>> = None;
                 let mut active_adb_serial: Option<String> = None;
                 let scrcpy_active = Arc::new(AtomicBool::new(false));
                 let mut usb_connect_satisfied: Option<Arc<AtomicBool>> = None;
+                let (hs_tx, mut hs_rx) = mpsc::channel::<HandshakedSession>(8);
 
                 // Spawn UDP LAN auto-discovery responder/beacon on port 51742.
                 tokio::spawn(run_lan_discovery_beacon(listen_port));
@@ -1784,13 +2038,22 @@ pub fn spawn_network_runtime(
                                         let _ = tx.try_send(SessionControlMsg::CameraControl(ctrl_cmd));
                                     }
                                 }
-                                NetCommand::StartRecording { path, width, height, fps } => {
+                                NetCommand::StartRecording {
+                                    dir,
+                                    stem,
+                                    width,
+                                    height,
+                                    fps,
+                                    expected_codec,
+                                } => {
                                     if let Some(tx) = &active_ctrl_tx {
                                         let _ = tx.try_send(SessionControlMsg::StartRecording {
-                                            path,
+                                            dir,
+                                            stem,
                                             width,
                                             height,
                                             fps,
+                                            expected_codec,
                                         });
                                     } else {
                                         let _ = proxy.send_event(AppEvent::RecordingStatusChanged {
@@ -1798,6 +2061,7 @@ pub fn spawn_network_runtime(
                                             duration_secs: 0,
                                             bytes: 0,
                                             path: None,
+                                            error: Some("No active device for recording".to_string()),
                                         });
                                     }
                                 }
@@ -1810,8 +2074,27 @@ pub fn spawn_network_runtime(
                                             duration_secs: 0,
                                             bytes: 0,
                                             path: None,
+                                            error: None,
                                         });
                                     }
+                                }
+                                NetCommand::Shutdown(done_tx) => {
+                                    if let Some(tx) = active_ctrl_tx.take() {
+                                        let _ = tx.try_send(SessionControlMsg::StopRecording);
+                                        let _ = tx.try_send(SessionControlMsg::ScrcpySystem(
+                                            SystemControlEvent::RemoteDisconnect,
+                                        ));
+                                    }
+                                    active_disconnect.store(true, Ordering::Release);
+                                    if let Some(handle) = active_session_handle.take() {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            handle,
+                                        )
+                                        .await;
+                                    }
+                                    let _ = done_tx.send(());
+                                    break;
                                 }
                                 NetCommand::SendDroppedFiles(paths) => {
                                     if let Some(serial) = active_adb_serial.clone() {
@@ -1882,7 +2165,7 @@ pub fn spawn_network_runtime(
                                             scrcpy_active.store(true, Ordering::Release);
                                             let scrcpy_flag = scrcpy_active.clone();
                                             let disc_check = disc.clone();
-                                            tokio::spawn(async move {
+                                            active_session_handle = Some(tokio::spawn(async move {
                                                 let _guard = adb_guard;
                                                 let peer = stream.peer_addr().unwrap_or_else(|_| {
                                                     SocketAddr::from(([127, 0, 0, 1], crate::scrcpy_host::DEFAULT_SCRCPY_FORWARD_PORT))
@@ -1917,7 +2200,7 @@ pub fn spawn_network_runtime(
                                                         },
                                                     );
                                                 }
-                                            });
+                                            }));
                                         }
                                         Err(err) => {
                                             active_adb_serial = None;
@@ -2033,7 +2316,7 @@ pub fn spawn_network_runtime(
                                     let satisfied = Arc::new(AtomicBool::new(false));
                                     usb_connect_satisfied = Some(satisfied.clone());
 
-                                    tokio::spawn(async move {
+                                    active_session_handle = Some(tokio::spawn(async move {
                                         match connect_usb_adb(
                                             DEFAULT_ADB_FORWARD_PORT,
                                             listen_port,
@@ -2095,9 +2378,84 @@ pub fn spawn_network_runtime(
                                                 );
                                             }
                                         }
-                                    });
+                                    }));
                                 }
                             }
+                        }
+                        Some(hs) = hs_rx.recv() => {
+                            if scrcpy_active.load(Ordering::Acquire) {
+                                tracing::info!(peer = %hs.peer, "Ignoring completed app handshake while ADB scrcpy is active");
+                                continue;
+                            }
+                            if let Some(flag) = &usb_connect_satisfied {
+                                flag.store(true, Ordering::Release);
+                            }
+                            // Only replace the existing session AFTER the new peer completes handshake.
+                            // Never send RemoteDisconnect on reconnect; just abort the stale socket!
+                            active_disconnect.store(true, Ordering::Relaxed);
+                            let disc = Arc::new(AtomicBool::new(false));
+                            active_disconnect = disc.clone();
+                            let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
+                            active_ctrl_tx = Some(ctrl_tx);
+                            active_adb_serial = None;
+                            scrcpy_active.store(false, Ordering::Release);
+
+                            let peer = hs.peer;
+                            let slot = frame_slot.clone();
+                            let out = audio_out.clone();
+                            let meter = audio_meter.clone();
+                            let dsp = dsp_state.clone();
+                            let pxy = proxy.clone();
+                            let transport_lbl = if peer.ip().is_loopback() {
+                                "USB ADB"
+                            } else {
+                                "TCP"
+                            };
+                            let disc_check = disc.clone();
+                            active_session_handle = Some(tokio::spawn(async move {
+                                let res = run_handshaked_session(
+                                    hs,
+                                    transport_lbl,
+                                    slot,
+                                    out,
+                                    meter,
+                                    dsp,
+                                    pxy.clone(),
+                                    ctrl_rx,
+                                    disc,
+                                )
+                                .await;
+                                if disc_check.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                match res {
+                                    Ok(()) => {
+                                        push_status(
+                                            &pxy,
+                                            StreamStatusUpdate {
+                                                state: ConnectionState::Listening,
+                                                device_name: "None".to_string(),
+                                                transport: format!("TCP :{listen_port}"),
+                                                decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                detail: format!("Session closed; listening on :{listen_port}"),
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%peer, error = %err, "TCP session ended with error");
+                                        push_status(
+                                            &pxy,
+                                            StreamStatusUpdate {
+                                                state: ConnectionState::Listening,
+                                                device_name: "None".to_string(),
+                                                transport: format!("TCP :{listen_port}"),
+                                                decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                detail: format!("Waiting (last error: {err})"),
+                                            },
+                                        );
+                                    }
+                                }
+                            }));
                         }
                         accept_res = async {
                             match &listener {
@@ -2113,71 +2471,22 @@ pub fn spawn_network_runtime(
                                         continue;
                                     }
                                     tracing::info!(%peer, "Accepted incoming TCP connection");
-                                    if let Some(flag) = &usb_connect_satisfied {
-                                        flag.store(true, Ordering::Release);
-                                    }
-                                    // Never send RemoteDisconnect to the phone on reconnect; just abort the stale socket!
-                                    active_disconnect.store(true, Ordering::Relaxed);
-                                    let disc = Arc::new(AtomicBool::new(false));
-                                    active_disconnect = disc.clone();
-                                    let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
-                                    active_ctrl_tx = Some(ctrl_tx);
-                                    active_adb_serial = None;
-                                    scrcpy_active.store(false, Ordering::Release);
-
-                                    let slot = frame_slot.clone();
-                                    let out = audio_out.clone();
-                                    let meter = audio_meter.clone();
-                                    let dsp = dsp_state.clone();
-                                    let pxy = proxy.clone();
-                                    let transport_lbl = if peer.ip().is_loopback() {
-                                        "USB ADB"
-                                    } else {
-                                        "TCP"
-                                    };
-                                    let disc_check = disc.clone();
+                                    let tx_hs = hs_tx.clone();
                                     tokio::spawn(async move {
-                                        let res = handle_client_session(
-                                            stream,
-                                            peer,
-                                            transport_lbl,
-                                            slot,
-                                            out,
-                                            meter,
-                                            dsp,
-                                            pxy.clone(),
-                                            ctrl_rx,
-                                            disc,
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            perform_server_handshake(stream, peer),
                                         )
-                                        .await;
-                                        if disc_check.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        match res {
-                                            Ok(()) => {
-                                                push_status(
-                                                    &pxy,
-                                                    StreamStatusUpdate {
-                                                        state: ConnectionState::Listening,
-                                                        device_name: "None".to_string(),
-                                                        transport: format!("TCP :{listen_port}"),
-                                                        decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                        detail: format!("Session closed; listening on :{listen_port}"),
-                                                    },
-                                                );
+                                        .await
+                                        {
+                                            Ok(Ok(hs)) => {
+                                                let _ = tx_hs.send(hs).await;
                                             }
-                                            Err(err) => {
-                                                tracing::warn!(%peer, error = %err, "TCP session ended with error");
-                                                push_status(
-                                                    &pxy,
-                                                    StreamStatusUpdate {
-                                                        state: ConnectionState::Listening,
-                                                        device_name: "None".to_string(),
-                                                        transport: format!("TCP :{listen_port}"),
-                                                        decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                        detail: format!("Waiting (last error: {err})"),
-                                                    },
-                                                );
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(%peer, error = %err, "Incoming handshake failed; keeping existing session");
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(%peer, "Incoming handshake timed out; keeping existing session");
                                             }
                                         }
                                     });
@@ -2346,13 +2655,30 @@ fn sync_adb_reverse_for_online_devices(
                 "-s",
                 &serial,
                 "reverse",
-                &format!("tcp:{listen_port}"),
+                &format!("tcp:{DEFAULT_LISTEN_PORT}"),
                 &format!("tcp:{listen_port}"),
             ])
             .output()
         {
             if rev.status.success() {
-                tracing::info!(%serial, listen_port, "Background adb reverse configured");
+                if listen_port != DEFAULT_LISTEN_PORT {
+                    let _ = std::process::Command::new(&adb_path)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args([
+                            "-s",
+                            &serial,
+                            "reverse",
+                            &format!("tcp:{listen_port}"),
+                            &format!("tcp:{listen_port}"),
+                        ])
+                        .output();
+                }
+                tracing::info!(
+                    %serial,
+                    device_port = DEFAULT_LISTEN_PORT,
+                    host_port = listen_port,
+                    "Background adb reverse configured"
+                );
                 reversed.insert(serial);
             }
         }
@@ -2432,10 +2758,22 @@ pub async fn connect_usb_adb(
                 "-s",
                 &serial,
                 "reverse",
-                &format!("tcp:{listen_port}"),
+                &format!("tcp:{DEFAULT_LISTEN_PORT}"),
                 &format!("tcp:{listen_port}"),
             ])
             .output();
+        if listen_port != DEFAULT_LISTEN_PORT {
+            let _ = std::process::Command::new(&adb_clone)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-s",
+                    &serial,
+                    "reverse",
+                    &format!("tcp:{listen_port}"),
+                    &format!("tcp:{listen_port}"),
+                ])
+                .output();
+        }
 
         let fwd = std::process::Command::new(&adb_clone)
             .creation_flags(CREATE_NO_WINDOW)

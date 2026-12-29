@@ -88,6 +88,12 @@ fn main() {
     let auto_vcam = args.iter().any(|a| a == "--auto-vcam");
     let auto_scrcpy = args.iter().any(|a| a == "--auto-scrcpy");
     let allow_multi = args.iter().any(|a| a == "--allow-multi");
+    let port_arg: Option<u16> = args
+        .iter()
+        .position(|a| a == "--port")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0);
     let log_file_path: Option<PathBuf> = args
         .iter()
         .position(|a| a == "--log-file")
@@ -153,6 +159,28 @@ fn main() {
         }
     }
 
+    let listen_port = if let Some(p) = port_arg {
+        p
+    } else {
+        let mut chosen = DEFAULT_LISTEN_PORT;
+        if std::net::TcpListener::bind(("0.0.0.0", DEFAULT_LISTEN_PORT)).is_err() {
+            for candidate in [48740u16, 48741, 41740, 0] {
+                if let Ok(probe) = std::net::TcpListener::bind(("0.0.0.0", candidate)) {
+                    if let Ok(addr) = probe.local_addr() {
+                        chosen = addr.port();
+                        tracing::warn!(
+                            default_port = DEFAULT_LISTEN_PORT,
+                            fallback_port = chosen,
+                            "Default TCP port unavailable (e.g. Hyper-V excluded range); using fallback port"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        chosen
+    };
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         portable,
@@ -164,7 +192,7 @@ fn main() {
         auto_scrcpy,
         data_dir = %data_dir.display(),
         log_file = %active_log_path.display(),
-        listen_addr = %format!("0.0.0.0:{DEFAULT_LISTEN_PORT}"),
+        listen_addr = %format!("0.0.0.0:{listen_port}"),
         proto = core_proto::protocol_banner(),
         audio_hz = core_audio::SAMPLE_RATE_HZ,
         "Starting GubCam Windows Host (Stage 6 Material 3 Expressive)"
@@ -181,7 +209,7 @@ fn main() {
         auto_scrcpy,
         data_dir,
         log_file_path: active_log_path,
-        listen_port: DEFAULT_LISTEN_PORT,
+        listen_port,
     };
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()

@@ -51,7 +51,7 @@
 - Toggleable on-screen telemetry strip (resolution, FPS, codec, bitrate, latency, battery, and phone temperature).
 - Automatic system language (`Russian` / `English`) and theme detection.
 - End-to-end Wi-Fi traffic encryption (**X25519 + HKDF-SHA256 + ChaCha20-Poly1305**).
-- System tray support, multi-device switching, and portable mode (`--portable`).
+- System tray support and portable mode (`--portable`).
 - Built-in logs under **Settings → Logs & diagnostics** on both Windows and Android (copy and share without ADB).
 
 ---

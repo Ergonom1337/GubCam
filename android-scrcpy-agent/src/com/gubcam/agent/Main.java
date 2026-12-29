@@ -114,7 +114,8 @@ public final class Main {
             ctrlThread.setDaemon(true);
             ctrlThread.start();
 
-            encoder = new ScreenEncoder(maxSize, bitrateBps, fps, useHevc, out, writeLock);
+            final long sessionStartNs = System.nanoTime();
+            encoder = new ScreenEncoder(maxSize, bitrateBps, fps, useHevc, sessionStartNs, out, writeLock);
             injector = new InputInjector(encoder, deviceController);
             deviceController.setInputInjector(injector);
 
@@ -130,7 +131,7 @@ public final class Main {
             videoThread.start();
 
             if (enableAudio) {
-                final AudioCapture audRef = new AudioCapture(out, writeLock);
+                final AudioCapture audRef = new AudioCapture(sessionStartNs, out, writeLock);
                 audioCapture = audRef;
                 audioThread = new Thread(audRef::runLoop, "gubcam-scrcpy-audio");
                 audioThread.start();

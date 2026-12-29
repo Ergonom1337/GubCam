@@ -2434,11 +2434,11 @@ fn draw_grade_slider_row(
     suffix: &str,
 ) -> bool {
     let mut changed = false;
-    let total_w = ui.max_rect().width().clamp(220.0, 316.0);
-    let label_w = 104.0_f32;
-    let value_w = 64.0_f32;
-    let gap = 8.0_f32;
-    let rail_w = (total_w - label_w - value_w - gap * 2.0).max(80.0);
+    let total_w = ui.available_width().clamp(200.0, 316.0);
+    let label_w = 96.0_f32;
+    let value_w = 56.0_f32;
+    let gap = 6.0_f32;
+    let rail_w = (total_w - label_w - value_w - gap * 2.0 - 16.0).max(60.0);
     let signed = *range.start() < 0.0;
 
     ui.horizontal(|ui| {
@@ -3261,42 +3261,46 @@ pub fn draw_settings_drawer(
                                 };
                                 let mut d_ep_changed = false;
                                 ui.horizontal(|ui| {
-                                    let btn_w = 88.0_f32;
-                                    let cb_w = (ui.available_width() - btn_w - 8.0).max(120.0);
-                                    ComboBox::from_id_salt("drawer_audio_endpoint_combo")
-                                        .width(cb_w)
-                                        .truncate()
-                                        .selected_text(ep_label)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut d_ep,
-                                                    None,
-                                                    s.audio_output_auto,
-                                                )
-                                                .changed()
-                                            {
-                                                d_ep_changed = true;
-                                            }
-                                            for ep in input.endpoints {
-                                                let suffix = if ep.is_default {
-                                                    format!(" {}", s.audio_default_suffix)
-                                                } else {
-                                                    String::new()
-                                                };
-                                                let lbl = format!("{}{}", ep.name, suffix);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let btn_w = 84.0_f32;
+                                    let cb_w = (ui.available_width() - btn_w - 6.0).max(110.0);
+                                    ui.allocate_ui(Vec2::new(cb_w, 26.0), |ui| {
+                                        ui.set_max_width(cb_w);
+                                        ComboBox::from_id_salt("drawer_audio_endpoint_combo")
+                                            .width(cb_w)
+                                            .truncate()
+                                            .selected_text(ep_label)
+                                            .show_ui(ui, |ui| {
                                                 if ui
                                                     .selectable_value(
                                                         &mut d_ep,
-                                                        Some(ep.id.clone()),
-                                                        lbl,
+                                                        None,
+                                                        s.audio_output_auto,
                                                     )
                                                     .changed()
                                                 {
                                                     d_ep_changed = true;
                                                 }
-                                            }
-                                        });
+                                                for ep in input.endpoints {
+                                                    let suffix = if ep.is_default {
+                                                        format!(" {}", s.audio_default_suffix)
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    let lbl = format!("{}{}", ep.name, suffix);
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut d_ep,
+                                                            Some(ep.id.clone()),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        d_ep_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
                                     let ref_r = ui.add(
                                         egui::Button::new(
                                             RichText::new(s.audio_refresh)
@@ -3461,63 +3465,71 @@ pub fn draw_settings_drawer(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let half_w = ((ui.available_width() - 8.0) * 0.5).max(90.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(s.lbl_fps)
-                                                .size(12.0)
-                                                .color(scheme.on_surface_variant),
-                                        );
-                                        let fps_r = ComboBox::from_id_salt("drawer_fps_combo")
-                                            .width(half_w)
-                                            .selected_text(format!("{} FPS", input.video_fps))
-                                            .show_ui(ui, |ui| {
-                                                for f in &fps_options {
-                                                    let is_sel = *f == input.video_fps;
-                                                    if ui
-                                                        .selectable_label(is_sel, format!("{f} FPS"))
-                                                        .clicked()
-                                                        && !is_sel
-                                                    {
-                                                        actions.set_stream_format = Some((
-                                                            input.video_width,
-                                                            input.video_height,
-                                                            *f,
-                                                            input.video_bitrate_kbps,
-                                                            input.video_codec,
-                                                        ));
+                                    ui.allocate_ui(Vec2::new(half_w, 46.0), |ui| {
+                                        ui.set_max_width(half_w);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(s.lbl_fps)
+                                                    .size(12.0)
+                                                    .color(scheme.on_surface_variant),
+                                            );
+                                            let fps_r = ComboBox::from_id_salt("drawer_fps_combo")
+                                                .width(half_w)
+                                                .truncate()
+                                                .selected_text(format!("{} FPS", input.video_fps))
+                                                .show_ui(ui, |ui| {
+                                                    for f in &fps_options {
+                                                        let is_sel = *f == input.video_fps;
+                                                        if ui
+                                                            .selectable_label(is_sel, format!("{f} FPS"))
+                                                            .clicked()
+                                                            && !is_sel
+                                                        {
+                                                            actions.set_stream_format = Some((
+                                                                input.video_width,
+                                                                input.video_height,
+                                                                *f,
+                                                                input.video_bitrate_kbps,
+                                                                input.video_codec,
+                                                            ));
+                                                        }
                                                     }
-                                                }
-                                            });
-                                        fps_r.response.on_hover_text(s.tip_format);
+                                                });
+                                            fps_r.response.on_hover_text(s.tip_format);
+                                        });
                                     });
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(s.lbl_bitrate)
-                                                .size(12.0)
-                                                .color(scheme.on_surface_variant),
-                                        );
-                                        let br_r = ComboBox::from_id_salt("drawer_br_combo")
-                                            .width(half_w)
-                                            .selected_text(format_br(input.video_bitrate_kbps))
-                                            .show_ui(ui, |ui| {
-                                                for b in bitrate_options {
-                                                    let is_sel = b == input.video_bitrate_kbps;
-                                                    if ui
-                                                        .selectable_label(is_sel, format_br(b))
-                                                        .clicked()
-                                                        && !is_sel
-                                                    {
-                                                        actions.set_stream_format = Some((
-                                                            input.video_width,
-                                                            input.video_height,
-                                                            input.video_fps,
-                                                            b,
-                                                            input.video_codec,
-                                                        ));
+                                    ui.allocate_ui(Vec2::new(half_w, 46.0), |ui| {
+                                        ui.set_max_width(half_w);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(s.lbl_bitrate)
+                                                    .size(12.0)
+                                                    .color(scheme.on_surface_variant),
+                                            );
+                                            let br_r = ComboBox::from_id_salt("drawer_br_combo")
+                                                .width(half_w)
+                                                .truncate()
+                                                .selected_text(format_br(input.video_bitrate_kbps))
+                                                .show_ui(ui, |ui| {
+                                                    for b in bitrate_options {
+                                                        let is_sel = b == input.video_bitrate_kbps;
+                                                        if ui
+                                                            .selectable_label(is_sel, format_br(b))
+                                                            .clicked()
+                                                            && !is_sel
+                                                        {
+                                                            actions.set_stream_format = Some((
+                                                                input.video_width,
+                                                                input.video_height,
+                                                                input.video_fps,
+                                                                b,
+                                                                input.video_codec,
+                                                            ));
+                                                        }
                                                     }
-                                                }
-                                            });
-                                        br_r.response.on_hover_text(s.tip_format);
+                                                });
+                                            br_r.response.on_hover_text(s.tip_format);
+                                        });
                                     });
                                 });
 

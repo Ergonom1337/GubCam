@@ -83,39 +83,54 @@ public final class Main {
             }
 
             final LocalSocket clientRef = client;
-            final java.net.ServerSocket ctrlSrv = new java.net.ServerSocket();
-            ctrlSrv.setReuseAddress(true);
-            ctrlSrv.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 51749), 4);
-            ctrlServer = ctrlSrv;
-            ctrlThread = new Thread(() -> {
-                while (!Thread.currentThread().isInterrupted()) {
-                    try (java.net.Socket ctrlConn = ctrlSrv.accept()) {
-                        int b = ctrlConn.getInputStream().read();
-                        if (b == 'C' || b == 'A') {
-                            int modeVariant = (b == 'A') ? 1 : 0;
-                            byte[] req = ProtoCodec.encodeSetOperatingModeReq(modeVariant);
-                            synchronized (writeLock) {
-                                ProtoCodec.writeFrame(out, ProtoCodec.CH_CONTROL,
-                                        ProtoCodec.FLAG_NONE, ProtoCodec.MSG_SET_OPERATING_MODE_REQ,
-                                        999, req);
+            final java.util.concurrent.atomic.AtomicReference<ScreenEncoder> encoderHolder =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            try {
+                final java.net.ServerSocket ctrlSrv = new java.net.ServerSocket();
+                ctrlSrv.setReuseAddress(true);
+                ctrlSrv.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 51749), 4);
+                ctrlServer = ctrlSrv;
+                ctrlThread = new Thread(() -> {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try (java.net.Socket ctrlConn = ctrlSrv.accept()) {
+                            int b = ctrlConn.getInputStream().read();
+                            if (b == 'C' || b == 'A') {
+                                int modeVariant = (b == 'A') ? 1 : 0;
+                                byte[] req = ProtoCodec.encodeSetOperatingModeReq(modeVariant);
+                                synchronized (writeLock) {
+                                    ProtoCodec.writeFrame(out, ProtoCodec.CH_CONTROL,
+                                            ProtoCodec.FLAG_NONE, ProtoCodec.MSG_SET_OPERATING_MODE_REQ,
+                                            999, req);
+                                }
+                                try { Thread.sleep(60); } catch (InterruptedException ignored) {}
+                                try { clientRef.close(); } catch (Throwable ignored) {}
+                                return;
+                            } else if (b == 'S') {
+                                try { clientRef.close(); } catch (Throwable ignored) {}
+                                return;
+                            } else if (b == '3' || b == '6') {
+                                ScreenEncoder enc = encoderHolder.get();
+                                if (enc != null) {
+                                    enc.setTargetFps((b == '3') ? 30 : 60);
+                                }
                             }
-                            try { Thread.sleep(60); } catch (InterruptedException ignored) {}
-                            try { clientRef.close(); } catch (Throwable ignored) {}
+                        } catch (IOException e) {
                             return;
-                        } else if (b == 'S') {
-                            try { clientRef.close(); } catch (Throwable ignored) {}
-                            return;
-                        }
-                    } catch (IOException e) {
-                        return;
-                    } catch (Throwable ignored) {}
-                }
-            }, "gubcam-scrcpy-ctrl");
-            ctrlThread.setDaemon(true);
-            ctrlThread.start();
+                        } catch (Throwable ignored) {}
+                    }
+                }, "gubcam-scrcpy-ctrl");
+                ctrlThread.setDaemon(true);
+                ctrlThread.start();
+            } catch (IOException e) {
+                System.err.println("[gubcam-agent] Optional loopback ctrl port 51749 unavailable: " + e.getMessage());
+            }
 
             final long sessionStartNs = System.nanoTime();
-            encoder = new ScreenEncoder(maxSize, bitrateBps, fps, useHevc, sessionStartNs, out, writeLock);
+            encoder = new ScreenEncoder(maxSize, bitrateBps, fps, useHevc, sessionStartNs, out, writeLock,
+                    () -> {
+                        try { clientRef.close(); } catch (Throwable ignored) {}
+                    });
+            encoderHolder.set(encoder);
             injector = new InputInjector(encoder, deviceController);
             deviceController.setInputInjector(injector);
 
@@ -128,12 +143,14 @@ public final class Main {
 
             final ScreenEncoder encRef = encoder;
             videoThread = new Thread(encRef::runLoop, "gubcam-scrcpy-video");
+            videoThread.setDaemon(true);
             videoThread.start();
 
             if (enableAudio) {
                 final AudioCapture audRef = new AudioCapture(sessionStartNs, out, writeLock);
                 audioCapture = audRef;
                 audioThread = new Thread(audRef::runLoop, "gubcam-scrcpy-audio");
+                audioThread.setDaemon(true);
                 audioThread.start();
             }
 
@@ -160,6 +177,7 @@ public final class Main {
                     } catch (Throwable ignored) {}
                 }
             }, "gubcam-scrcpy-clip");
+            clipThread.setDaemon(true);
             clipThread.start();
 
             int pongSeq = 1;
@@ -221,6 +239,7 @@ public final class Main {
             try { if (server != null) server.close(); } catch (Throwable ignored) {}
             try { if (videoThread != null) videoThread.join(1000); } catch (Throwable ignored) {}
             try { if (audioThread != null) audioThread.join(500); } catch (Throwable ignored) {}
+            System.exit(0);
         }
     }
 

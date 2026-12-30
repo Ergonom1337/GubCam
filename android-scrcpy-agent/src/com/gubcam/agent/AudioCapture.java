@@ -1,9 +1,12 @@
 package com.gubcam.agent;
 
+import android.content.AttributionSource;
+import android.content.Context;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Build;
+import android.os.Process;
 
 import java.io.OutputStream;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,7 +29,7 @@ final class AudioCapture {
     private final OutputStream out;
     private final Object writeLock;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private AudioRecord recorder;
+    private volatile AudioRecord recorder;
     private int audioSeq = 1;
 
     AudioCapture(long sessionStartNs, OutputStream out, Object writeLock) {
@@ -67,8 +70,12 @@ final class AudioCapture {
 
             while (running.get()) {
                 int read = recorder.read(pcmBuf, 0, FRAME_BYTES);
-                if (read <= 0) {
+                if (read == 0) {
                     continue;
+                }
+                if (read < 0) {
+                    System.err.println("[gubcam-agent] AudioRecord read error: " + read);
+                    break;
                 }
                 long ptsUs = Math.max(0L, (System.nanoTime() - sessionStartNs) / 1000L);
                 short peak = ProtoCodec.computePeakDbfsX100(pcmBuf, read);
@@ -94,21 +101,72 @@ final class AudioCapture {
                     .setSampleRate(SAMPLE_RATE)
                     .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
                     .build();
-            AudioRecord rec = new AudioRecord.Builder()
+            AudioRecord.Builder builder = new AudioRecord.Builder()
                     .setAudioSource(source)
                     .setAudioFormat(format)
-                    .setBufferSizeInBytes(bufSize)
-                    .build();
+                    .setBufferSizeInBytes(bufSize);
+            // Android 12+ (API 31+) requires AttributionSource ("com.android.shell", UID 2000)
+            // when building AudioRecord inside app_process without an ActivityThread context.
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    AttributionSource attr = new AttributionSource.Builder(Process.myUid())
+                            .setPackageName("com.android.shell")
+                            .build();
+                    android.content.Context fakeCtx = new android.content.ContextWrapper(null) {
+                        @Override
+                        public String getOpPackageName() {
+                            return "com.android.shell";
+                        }
+
+                        @Override
+                        public String getPackageName() {
+                            return "com.android.shell";
+                        }
+
+                        @Override
+                        public AttributionSource getAttributionSource() {
+                            return attr;
+                        }
+
+                        @Override
+                        public String getAttributionTag() {
+                            return null;
+                        }
+
+                        @Override
+                        public int getDeviceId() {
+                            return Context.DEVICE_ID_DEFAULT;
+                        }
+
+                        @Override
+                        public Context createAttributionContext(String attributionTag) {
+                            return this;
+                        }
+                    };
+                    builder.getClass().getMethod("setContext", Context.class).invoke(builder, fakeCtx);
+                } catch (Throwable t) {
+                    System.err.println("[gubcam-agent] AudioRecord AttributionSource setup failed: " + t.getMessage());
+                }
+            }
+            AudioRecord rec = builder.build();
             if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
                 return rec;
             }
             rec.release();
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            System.err.println("[gubcam-agent] tryOpenRecorder(" + source + ") failed: " + t.getMessage());
+        }
         return null;
     }
 
     void stop() {
         running.set(false);
+        AudioRecord rec = recorder;
+        if (rec != null) {
+            try {
+                rec.stop();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void stopAndRelease() {

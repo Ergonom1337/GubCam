@@ -27,6 +27,7 @@ class LanDiscovery(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var rxThread: Thread? = null
     private var probeThread: Thread? = null
+    @Volatile
     private var socket: DatagramSocket? = null
     private val hosts = LinkedHashMap<String, DiscoveredHost>()
 
@@ -63,19 +64,24 @@ class LanDiscovery(
     }
 
     private fun listenLoop() {
+        var sock: DatagramSocket? = null
         try {
-            val sock = DatagramSocket(null).apply {
+            val bound = DatagramSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
                 soTimeout = 1000
                 bind(InetSocketAddress(DISCOVERY_PORT))
             }
-            socket = sock
+            sock = bound
+            if (!running.get()) {
+                return
+            }
+            socket = bound
             val buf = ByteArray(512)
             while (running.get()) {
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
-                    sock.receive(pkt)
+                    bound.receive(pkt)
                     val msg = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8).trim()
                     if (msg.startsWith("GUBCAM_DISC_V1|")) {
                         val parts = msg.split('|')
@@ -113,6 +119,13 @@ class LanDiscovery(
             }
         } catch (_: Throwable) {
             // Best-effort LAN discovery; manual IP / QR remain available.
+        } finally {
+            try {
+                sock?.close()
+            } catch (_: Throwable) {}
+            if (socket === sock) {
+                socket = null
+            }
         }
     }
 

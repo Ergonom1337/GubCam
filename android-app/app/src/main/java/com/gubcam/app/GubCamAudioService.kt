@@ -35,6 +35,9 @@ object GubCamAudioServiceBus {
 
     @Volatile
     var onStoppedFromNotification: (() -> Unit)? = null
+
+    @Volatile
+    var activeService: GubCamAudioService? = null
 }
 
 /**
@@ -42,6 +45,9 @@ object GubCamAudioServiceBus {
  * continues streaming uninterrupted with the display turned off.
  */
 class GubCamAudioService : Service() {
+    private val jniExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "gubcam-audio-svc-jni").apply { isDaemon = true }
+    }
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioStreamer: AudioMicStreamer? = null
     private var currentMuted: Boolean = false
@@ -52,6 +58,7 @@ class GubCamAudioService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        GubCamAudioServiceBus.activeService = this
         ensureNotificationChannel()
     }
 
@@ -65,7 +72,11 @@ class GubCamAudioService : Service() {
                 currentSource = AndroidMicSourceOption.fromNameOrDefault(sourceName)
 
                 // Promote promptly to satisfy Android 12+/14+/15 foreground service timeouts.
-                enterForeground(buildNotification())
+                if (!enterForeground(buildNotification())) {
+                    stopCaptureAndRelease()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 acquireWakeLock()
                 startOrUpdateStreamer()
                 GubCamAudioServiceBus.isRunning.set(true)
@@ -126,7 +137,11 @@ class GubCamAudioService : Service() {
     }
 
     override fun onDestroy() {
+        if (GubCamAudioServiceBus.activeService === this) {
+            GubCamAudioServiceBus.activeService = null
+        }
         stopCaptureAndRelease()
+        jniExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -159,8 +174,24 @@ class GubCamAudioService : Service() {
     private fun applyMute(muted: Boolean) {
         currentMuted = muted
         audioStreamer?.setLocalMuted(muted)
-        NativeBridge.sendMuteState(muted)
+        jniExecutor.execute {
+            try {
+                NativeBridge.sendMuteState(muted)
+            } catch (_: Throwable) {}
+        }
         GubCamAudioServiceBus.onMuteChanged?.invoke(muted)
+        updateNotification()
+    }
+
+    private fun applyCodec(opus: Boolean) {
+        currentUseOpus = opus
+        audioStreamer?.setUseOpus(opus)
+        updateNotification()
+    }
+
+    private fun applySource(source: AndroidMicSourceOption) {
+        currentSource = source
+        audioStreamer?.setMicSource(source)
         updateNotification()
     }
 
@@ -171,8 +202,8 @@ class GubCamAudioService : Service() {
         releaseWakeLock()
     }
 
-    private fun enterForeground(notification: Notification) {
-        try {
+    private fun enterForeground(notification: Notification): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -182,18 +213,18 @@ class GubCamAudioService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (t: SecurityException) {
             Log.e(TAG, "Missing permission for microphone foreground service", t)
             GubCamAudioServiceBus.onError?.invoke("Microphone permission required for Audio-Only service")
-            stopCaptureAndRelease()
-            stopSelf()
+            false
         } catch (t: Throwable) {
             Log.e(TAG, "Failed entering foreground", t)
             GubCamAudioServiceBus.onError?.invoke(t.message ?: "Failed starting audio service")
+            false
         }
     }
 
-    @SuppressLint("WakelockTimeout")
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -201,7 +232,7 @@ class GubCamAudioService : Service() {
             setReferenceCounted(false)
         }
         try {
-            lock.acquire()
+            lock.acquire(6 * 60 * 60 * 1000L)
             wakeLock = lock
         } catch (t: Throwable) {
             Log.w(TAG, "Failed acquiring PARTIAL_WAKE_LOCK", t)
@@ -333,38 +364,63 @@ class GubCamAudioService : Service() {
                 putExtra(EXTRA_MIC_SOURCE, source.name)
                 putExtra(EXTRA_MUTED, muted)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Cannot start audio foreground service from current state", t)
+                GubCamAudioServiceBus.onError?.invoke(t.message ?: "Audio service start blocked")
+            }
         }
 
         fun setMuted(context: Context, muted: Boolean) {
-            val intent = Intent(context, GubCamAudioService::class.java).apply {
-                action = ACTION_SET_MUTE
-                putExtra(EXTRA_MUTED, muted)
+            GubCamAudioServiceBus.activeService?.let {
+                it.applyMute(muted)
+                return
             }
-            context.startService(intent)
+            if (!GubCamAudioServiceBus.isRunning.get()) return
+            try {
+                val intent = Intent(context, GubCamAudioService::class.java).apply {
+                    action = ACTION_SET_MUTE
+                    putExtra(EXTRA_MUTED, muted)
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {}
         }
 
         fun setCodec(context: Context, useOpus: Boolean) {
-            val intent = Intent(context, GubCamAudioService::class.java).apply {
-                action = ACTION_SET_CODEC
-                putExtra(EXTRA_USE_OPUS, useOpus)
+            GubCamAudioServiceBus.activeService?.let {
+                it.applyCodec(useOpus)
+                return
             }
-            context.startService(intent)
+            if (!GubCamAudioServiceBus.isRunning.get()) return
+            try {
+                val intent = Intent(context, GubCamAudioService::class.java).apply {
+                    action = ACTION_SET_CODEC
+                    putExtra(EXTRA_USE_OPUS, useOpus)
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {}
         }
 
         fun setSource(context: Context, source: AndroidMicSourceOption) {
-            val intent = Intent(context, GubCamAudioService::class.java).apply {
-                action = ACTION_SET_SOURCE
-                putExtra(EXTRA_MIC_SOURCE, source.name)
+            GubCamAudioServiceBus.activeService?.let {
+                it.applySource(source)
+                return
             }
-            context.startService(intent)
+            if (!GubCamAudioServiceBus.isRunning.get()) return
+            try {
+                val intent = Intent(context, GubCamAudioService::class.java).apply {
+                    action = ACTION_SET_SOURCE
+                    putExtra(EXTRA_MIC_SOURCE, source.name)
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {}
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, GubCamAudioService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            try {
+                context.stopService(Intent(context, GubCamAudioService::class.java))
+            } catch (_: Throwable) {}
         }
     }
 }

@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -20,6 +21,7 @@ import androidx.core.content.ContextCompat
  */
 class GubCamCameraService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,10 +51,10 @@ class GubCamCameraService : Service() {
                     } else {
                         startForeground(NOTIFICATION_ID, notif)
                     }
-                } catch (_: Throwable) {
-                    try {
-                        startForeground(NOTIFICATION_ID, notif)
-                    } catch (_: Throwable) {}
+                } catch (t: Throwable) {
+                    GubCamLogger.w("GubCamCameraService", "startForeground failed: ${t.message}")
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
                 acquireWakeLock()
                 GubCamLogger.i("GubCamCameraService", "Camera foreground service started")
@@ -87,14 +89,30 @@ class GubCamCameraService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gubcam:camera_stream").apply {
-                setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L)
-            }
-        } catch (_: Throwable) {}
+        if (wakeLock?.isHeld != true) {
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gubcam:camera_stream").apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L)
+                }
+            } catch (_: Throwable) {}
+        }
+        if (wifiLock?.isHeld != true) {
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "gubcam:camera_wifi_ll")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun releaseWakeLock() {
@@ -102,6 +120,10 @@ class GubCamCameraService : Service() {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Throwable) {}
         wakeLock = null
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {}
+        wifiLock = null
     }
 
     private fun ensureChannel() {

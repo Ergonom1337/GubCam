@@ -14,6 +14,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Hardware H.264 screen encoder for {@code android-scrcpy-agent} (Mode 3A).
@@ -27,14 +28,16 @@ final class ScreenEncoder {
     private static final String MIME_HEVC = "video/hevc";
     private final int maxSize;
     private final int bitrateBps;
-    private final int fps;
+    private volatile int fps;
     private final boolean useHevc;
     private final long sessionStartNs;
     private boolean activeHevc = false;
     private final OutputStream out;
     private final Object writeLock;
+    private final Runnable onFatalError;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean keyframeRequested = new AtomicBoolean(false);
+    private final AtomicInteger pendingFps = new AtomicInteger(0);
 
     private volatile int displayWidth = 1080;
     private volatile int displayHeight = 1920;
@@ -46,7 +49,7 @@ final class ScreenEncoder {
     private Object virtualDisplayObj;
     private int videoSeq = 1;
 
-    ScreenEncoder(int maxSize, int bitrateBps, int fps, boolean useHevc, long sessionStartNs, OutputStream out, Object writeLock) {
+    ScreenEncoder(int maxSize, int bitrateBps, int fps, boolean useHevc, long sessionStartNs, OutputStream out, Object writeLock, Runnable onFatalError) {
         this.maxSize = maxSize;
         this.bitrateBps = bitrateBps;
         this.fps = fps;
@@ -54,6 +57,7 @@ final class ScreenEncoder {
         this.sessionStartNs = sessionStartNs;
         this.out = out;
         this.writeLock = writeLock;
+        this.onFatalError = onFatalError;
         refreshDisplayInfo();
     }
 
@@ -67,6 +71,13 @@ final class ScreenEncoder {
 
     void requestKeyframe() {
         keyframeRequested.set(true);
+    }
+
+    void setTargetFps(int targetFps) {
+        int clamped = (targetFps <= 45) ? 30 : 60;
+        if (clamped != fps) {
+            pendingFps.set(clamped);
+        }
     }
 
     void refreshDisplayInfo() {
@@ -92,8 +103,9 @@ final class ScreenEncoder {
     private int[] computeEncodedSize(int w, int h) {
         int maxDim = Math.max(w, h);
         double scale = (maxSize > 0 && maxDim > maxSize) ? ((double) maxSize / maxDim) : 1.0;
-        int ew = ((int) Math.round(w * scale)) & ~1;
-        int eh = ((int) Math.round(h * scale)) & ~1;
+        // Align to multiples of 8 so phones like 1080x2340 don't produce 886px rejected by HW encoders.
+        int ew = ((int) Math.round(w * scale)) & ~7;
+        int eh = ((int) Math.round(h * scale)) & ~7;
         if (ew < 16) ew = 16;
         if (eh < 16) eh = 16;
         return new int[]{ew, eh};
@@ -112,26 +124,31 @@ final class ScreenEncoder {
     }
 
     private MediaFormat buildFormat(String mime, int ew, int eh, int tier, boolean lowLatency) {
+        int targetFps = (fps <= 45) ? 30 : 60;
+        long repeatAfterUs = 1_000_000L / targetFps;
         MediaFormat format = MediaFormat.createVideoFormat(mime, ew, eh);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, targetFps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
         if (tier == 0) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps);
             if (Build.VERSION.SDK_INT >= 29) {
                 format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) targetFps);
             }
             if (lowLatency) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
-            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L);
+            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatAfterUs);
         } else if (tier == 1) {
             if (Build.VERSION.SDK_INT >= 29) {
                 format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) targetFps);
             }
-            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L);
+            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatAfterUs);
         }
         // tier == 2: required keys only
         return format;
@@ -223,6 +240,18 @@ final class ScreenEncoder {
                         continue;
                     }
                 }
+                int reqFps = pendingFps.getAndSet(0);
+                if (reqFps > 0 && reqFps != fps) {
+                    fps = reqFps;
+                    System.out.println("[gubcam-agent] Screen FPS changed -> " + fps + "fps");
+                    stopAndRelease();
+                    codec = createAndConfigureEncoder(ew, eh);
+                    inputSurface = codec.createInputSurface();
+                    createVirtualDisplayMirror(ew, eh);
+                    codec.start();
+                    csdSent = null;
+                    continue;
+                }
                 if (keyframeRequested.getAndSet(false)) {
                     Bundle params = new Bundle();
                     params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
@@ -296,6 +325,9 @@ final class ScreenEncoder {
         } catch (Throwable t) {
             if (running.get()) {
                 System.err.println("[gubcam-agent] ScreenEncoder error: " + t.getMessage());
+                if (onFatalError != null) {
+                    onFatalError.run();
+                }
             }
         } finally {
             stopAndRelease();
@@ -334,21 +366,28 @@ final class ScreenEncoder {
             Method createDisplay = sc.getMethod("createDisplay", String.class, boolean.class);
             IBinder token = (IBinder) createDisplay.invoke(null, "gubcam-scrcpy", false);
             if (token != null) {
-                sc.getMethod("openTransaction").invoke(null);
                 try {
-                    sc.getMethod("setDisplaySurface", IBinder.class, Surface.class)
-                            .invoke(null, token, inputSurface);
-                    sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class)
-                            .invoke(null, token, 0,
-                                    new Rect(0, 0, displayWidth, displayHeight),
-                                    new Rect(0, 0, ew, eh));
-                    sc.getMethod("setDisplayLayerStack", IBinder.class, int.class)
-                            .invoke(null, token, 0);
-                } finally {
-                    sc.getMethod("closeTransaction").invoke(null);
+                    sc.getMethod("openTransaction").invoke(null);
+                    try {
+                        sc.getMethod("setDisplaySurface", IBinder.class, Surface.class)
+                                .invoke(null, token, inputSurface);
+                        sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class)
+                                .invoke(null, token, 0,
+                                        new Rect(0, 0, displayWidth, displayHeight),
+                                        new Rect(0, 0, ew, eh));
+                        sc.getMethod("setDisplayLayerStack", IBinder.class, int.class)
+                                .invoke(null, token, 0);
+                    } finally {
+                        sc.getMethod("closeTransaction").invoke(null);
+                    }
+                    scDisplayToken = token;
+                    return;
+                } catch (Throwable t) {
+                    try {
+                        sc.getMethod("destroyDisplay", IBinder.class).invoke(null, token);
+                    } catch (Throwable ignored) {}
+                    throw t;
                 }
-                scDisplayToken = token;
-                return;
             }
         } catch (Throwable ignored) {
             // Fall through to DisplayManager reflection for Android 14+.
@@ -360,6 +399,9 @@ final class ScreenEncoder {
                 "createVirtualDisplay",
                 String.class, int.class, int.class, int.class, Surface.class);
         virtualDisplayObj = createVd.invoke(null, "gubcam-scrcpy", ew, eh, 0, inputSurface);
+        if (virtualDisplayObj == null) {
+            throw new IllegalStateException("DisplayManager.createVirtualDisplay returned null");
+        }
     }
 
     void stop() {

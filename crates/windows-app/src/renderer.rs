@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use windows_vcam::{MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH, SLOT_BYTE_CAPACITY};
+use windows_vcam::SLOT_BYTE_CAPACITY;
 
 use crate::decoder::DecodedFrame;
 use crate::lut::Lut3D;
@@ -25,6 +25,8 @@ pub struct ColorGradeParams {
     pub freeze_frame: bool,
     /// `0 = Original/Auto`, `1 = 16:9`, `2 = 4:3`, `3 = 1:1`
     pub aspect_mode: u32,
+    /// Pan offset (`-1.0..=1.0`) along the cropped axis when `aspect_mode != 0`.
+    pub crop_offset: f32,
 }
 
 impl Default for ColorGradeParams {
@@ -42,6 +44,7 @@ impl Default for ColorGradeParams {
             privacy_shield: false,
             freeze_frame: false,
             aspect_mode: 0,
+            crop_offset: 0.0,
         }
     }
 }
@@ -66,6 +69,8 @@ struct GradeUniforms {
     src_w: f32,
     src_h: f32,
     sensor_rot_steps: u32,
+    lut_domain_min: vec4<f32>,
+    lut_domain_max: vec4<f32>,
 };
 
 struct VsOut {
@@ -187,12 +192,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (aspect_mode == 1u) { tgt_a = 16.0 / 9.0; }
         else if (aspect_mode == 2u) { tgt_a = 4.0 / 3.0; }
         else if (aspect_mode == 3u) { tgt_a = 1.0; }
+        let crop_off = clamp(grade.lut_domain_min.w, -1.0, 1.0);
         if (src_a > tgt_a) {
             let s = tgt_a / src_a;
-            uv.x = (uv.x - 0.5) * s + 0.5;
+            let center = 0.5 + crop_off * 0.5 * (1.0 - s);
+            uv.x = (uv.x - 0.5) * s + center;
         } else if (src_a < tgt_a) {
             let s = src_a / tgt_a;
-            uv.y = (uv.y - 0.5) * s + 0.5;
+            let center = 0.5 + crop_off * 0.5 * (1.0 - s);
+            uv.y = (uv.y - 0.5) * s + center;
         }
     }
 
@@ -274,11 +282,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     rgb = mix(vec3<f32>(luma), rgb, grade.saturation);
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Trilinear 3D LUT lookup blended by lut_strength
+    // Trilinear 3D LUT lookup blended by lut_strength (input normalized by DOMAIN_MIN/MAX)
     if (grade.lut_strength > 0.001 && grade.lut_size >= 2.0) {
+        let dom_span = max(grade.lut_domain_max.xyz - grade.lut_domain_min.xyz, vec3<f32>(1e-5));
+        let dom_rgb = clamp((rgb - grade.lut_domain_min.xyz) / dom_span, vec3<f32>(0.0), vec3<f32>(1.0));
         let scale = (grade.lut_size - 1.0) / grade.lut_size;
         let offset = 0.5 / grade.lut_size;
-        let lut_coord = rgb * scale + vec3<f32>(offset);
+        let lut_coord = dom_rgb * scale + vec3<f32>(offset);
         let graded = textureSample(lut_tex, lut_samp, lut_coord).rgb;
         rgb = mix(rgb, graded, clamp(grade.lut_strength, 0.0, 1.0));
     }
@@ -359,17 +369,37 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let src_dims = textureDimensions(src_tex);
+    let max_x = i32(max(src_dims.x, 1u) - 1u);
+    let max_y = i32(max(src_dims.y, 1u) - 1u);
+    let need_scale = src_dims.x != params.width || src_dims.y != params.height;
+
     let x0 = gid.x * 4u;
     let y0 = gid.y * 2u;
-    let max_x = i32(params.width - 1u);
-    let max_y = i32(params.height - 1u);
 
-    let rx0 = min(i32(x0), max_x);
-    let rx1 = min(i32(x0 + 1u), max_x);
-    let rx2 = min(i32(x0 + 2u), max_x);
-    let rx3 = min(i32(x0 + 3u), max_x);
-    let ry0 = min(i32(y0), max_y);
-    let ry1 = min(i32(y0 + 1u), max_y);
+    var rx0: i32;
+    var rx1: i32;
+    var rx2: i32;
+    var rx3: i32;
+    var ry0: i32;
+    var ry1: i32;
+    if (need_scale) {
+        let sx = f32(src_dims.x) / f32(max(params.width, 1u));
+        let sy = f32(src_dims.y) / f32(max(params.height, 1u));
+        rx0 = min(i32((f32(x0) + 0.5) * sx), max_x);
+        rx1 = min(i32((f32(x0 + 1u) + 0.5) * sx), max_x);
+        rx2 = min(i32((f32(x0 + 2u) + 0.5) * sx), max_x);
+        rx3 = min(i32((f32(x0 + 3u) + 0.5) * sx), max_x);
+        ry0 = min(i32((f32(y0) + 0.5) * sy), max_y);
+        ry1 = min(i32((f32(y0 + 1u) + 0.5) * sy), max_y);
+    } else {
+        rx0 = min(i32(x0), max_x);
+        rx1 = min(i32(x0 + 1u), max_x);
+        rx2 = min(i32(x0 + 2u), max_x);
+        rx3 = min(i32(x0 + 3u), max_x);
+        ry0 = min(i32(y0), max_y);
+        ry1 = min(i32(y0 + 1u), max_y);
+    }
 
     let c00 = textureLoad(src_tex, vec2<i32>(rx0, ry0), 0).rgb;
     let c10 = textureLoad(src_tex, vec2<i32>(rx1, ry0), 0).rgb;
@@ -460,17 +490,33 @@ impl Nv12StagingSlot {
 }
 
 fn nv12_layout(raw_width: u32, raw_height: u32) -> Option<(u32, u32, u32, usize, u32, usize)> {
-    let w = (raw_width & !1).min(MAX_FRAME_WIDTH);
-    let h = (raw_height & !1).min(MAX_FRAME_HEIGHT);
-    if w < 2 || h < 2 {
+    const MAX_DIM: u32 = 3840;
+    if raw_width < 2 || raw_height < 2 {
         return None;
     }
-    let y_stride = (w + 3) & !3;
-    let uv_offset = (y_stride as usize) * (h as usize);
-    let uv_stride = y_stride;
-    let total_bytes = uv_offset + (uv_stride as usize) * ((h / 2) as usize);
+    let mut w = (raw_width & !1).max(2);
+    let mut h = (raw_height & !1).max(2);
+    let max_axis = w.max(h);
+    if max_axis > MAX_DIM {
+        let scale = MAX_DIM as f64 / max_axis as f64;
+        w = (((w as f64 * scale).floor() as u32) & !1).max(2);
+        h = (((h as f64 * scale).floor() as u32) & !1).max(2);
+    }
+    let mut y_stride = (w + 3) & !3;
+    let mut uv_offset = (y_stride as usize) * (h as usize);
+    let mut uv_stride = y_stride;
+    let mut total_bytes = uv_offset + (uv_stride as usize) * ((h / 2) as usize);
     if total_bytes > SLOT_BYTE_CAPACITY {
-        return None;
+        let scale = ((SLOT_BYTE_CAPACITY as f64) / (total_bytes as f64)).sqrt() * 0.999;
+        w = (((w as f64 * scale).floor() as u32) & !1).max(2);
+        h = (((h as f64 * scale).floor() as u32) & !1).max(2);
+        y_stride = (w + 3) & !3;
+        uv_offset = (y_stride as usize) * (h as usize);
+        uv_stride = y_stride;
+        total_bytes = uv_offset + (uv_stride as usize) * ((h / 2) as usize);
+        if total_bytes > SLOT_BYTE_CAPACITY {
+            return None;
+        }
     }
     Some((w, h, y_stride, uv_offset, uv_stride, total_bytes))
 }
@@ -533,6 +579,8 @@ pub struct VideoRenderer {
     sensor_rotation_steps: u32,
     is_front_camera: bool,
     lut_size: u32,
+    lut_domain_min: [f32; 3],
+    lut_domain_max: [f32; 3],
     lut_tex: wgpu::Texture,
     lut_view: wgpu::TextureView,
 
@@ -734,7 +782,7 @@ impl VideoRenderer {
 
         let grade_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gubcam_grade_uniform"),
-            size: 48,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -943,6 +991,8 @@ impl VideoRenderer {
             sensor_rotation_steps: 0,
             is_front_camera: false,
             lut_size: default_lut.size,
+            lut_domain_min: default_lut.domain_min,
+            lut_domain_max: default_lut.domain_max,
             lut_tex,
             lut_view,
             cf_bgl,
@@ -1340,7 +1390,7 @@ impl VideoRenderer {
         if self.last_frame_is_nv12 {
             flags |= FLAG_NV12;
         }
-        let mut raw = [0u8; 48];
+        let mut raw = [0u8; 80];
         raw[0..4].copy_from_slice(&g.brightness.to_le_bytes());
         raw[4..8].copy_from_slice(&g.contrast.to_le_bytes());
         raw[8..12].copy_from_slice(&g.saturation.to_le_bytes());
@@ -1353,6 +1403,14 @@ impl VideoRenderer {
         raw[36..40].copy_from_slice(&(self.src_width as f32).to_le_bytes());
         raw[40..44].copy_from_slice(&(self.src_height as f32).to_le_bytes());
         raw[44..48].copy_from_slice(&(self.sensor_rotation_steps & 3).to_le_bytes());
+        raw[48..52].copy_from_slice(&self.lut_domain_min[0].to_le_bytes());
+        raw[52..56].copy_from_slice(&self.lut_domain_min[1].to_le_bytes());
+        raw[56..60].copy_from_slice(&self.lut_domain_min[2].to_le_bytes());
+        raw[60..64].copy_from_slice(&g.crop_offset.clamp(-1.0, 1.0).to_le_bytes());
+        raw[64..68].copy_from_slice(&self.lut_domain_max[0].to_le_bytes());
+        raw[68..72].copy_from_slice(&self.lut_domain_max[1].to_le_bytes());
+        raw[72..76].copy_from_slice(&self.lut_domain_max[2].to_le_bytes());
+        raw[76..80].copy_from_slice(&0.0_f32.to_le_bytes());
         self.queue.write_buffer(&self.grade_uniform_buf, 0, &raw);
     }
 
@@ -1368,8 +1426,11 @@ impl VideoRenderer {
 
     pub fn set_lut_3d(&mut self, lut: &Lut3D) {
         let size = lut.size.clamp(2, 65);
+        self.lut_domain_min = lut.domain_min;
+        self.lut_domain_max = lut.domain_max;
         if size == self.lut_size {
             Self::upload_lut_data(&self.queue, &self.lut_tex, size, &lut.data_rgba8);
+            self.write_grade_uniform();
         } else {
             let (tex, view) = Self::create_lut_texture(&self.device, &self.queue, lut);
             self.lut_size = size;

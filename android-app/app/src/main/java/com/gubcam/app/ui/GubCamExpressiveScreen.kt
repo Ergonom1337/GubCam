@@ -8,6 +8,8 @@ import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -150,8 +152,8 @@ import com.gubcam.app.ui.theme.ThemePreference
 @Composable
 internal fun GubCamExpressiveScreen(
     state: UiState,
-    streamStats: StreamStats,
-    audioStats: AudioStats,
+    streamStatsProvider: () -> StreamStats,
+    audioStatsProvider: () -> AudioStats,
     onLanguageChange: (AppLanguage) -> Unit,
     onThemePreferenceChange: (ThemePreference) -> Unit,
     onToggleShowTelemetry: (Boolean) -> Unit,
@@ -172,7 +174,7 @@ internal fun GubCamExpressiveScreen(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenDeveloperOptions: () -> Unit,
     onPermissionError: (String) -> Unit,
-    onPreviewSurfaceChanged: (Surface?) -> Unit,
+    onPreviewSurfaceChanged: (Surface?, SurfaceTexture?) -> Unit,
     onSelectCameraId: (String) -> Unit,
     onSelectVideoFormat: (width: Int, height: Int, fps: Int, bitrateKbps: Int, useHevc: Boolean) -> Unit,
     onRotateQuick: () -> Unit,
@@ -268,7 +270,6 @@ internal fun GubCamExpressiveScreen(
     val effectiveMuted = state.localMuted || state.remoteMuted
     val effectiveStreaming = state.isStreaming || state.externalUsbScrcpy
     val micActive = state.isStreaming && state.operatingMode != StreamOperatingMode.SCREEN_MIRROR
-    val vuPeakDbfs = if (micActive) audioStats.peakDbfs else -96f
     val waitingForConnection = !state.externalUsbScrcpy && (
         state.isConnecting ||
             state.statusText.startsWith("Waiting for USB") ||
@@ -321,10 +322,10 @@ internal fun GubCamExpressiveScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        if (state.isStreaming && targetMode == StreamOperatingMode.CAMERA_AUDIO && hasCameraPerm) {
+                        if (isLiveConnected && targetMode == StreamOperatingMode.CAMERA_AUDIO && hasCameraPerm) {
                             LiveCameraPreviewCard(
                                 state = state,
-                                streamStats = streamStats,
+                                streamStatsProvider = streamStatsProvider,
                                 strings = strings,
                                 isLiveConnected = isLiveConnected,
                                 waitingForConnection = waitingForConnection,
@@ -342,7 +343,7 @@ internal fun GubCamExpressiveScreen(
                             HeroStatusCard(
                                 mode = targetMode,
                                 state = state,
-                                streamStats = streamStats,
+                                streamStatsProvider = streamStatsProvider,
                                 strings = strings,
                                 isLiveConnected = isLiveConnected,
                                 waitingForConnection = waitingForConnection,
@@ -436,10 +437,11 @@ internal fun GubCamExpressiveScreen(
                     )
                 }
 
-                // Compact Audio VU-Meter bar
+                // Compact Audio VU-Meter bar (isolated recomposition scope so 20 Hz VU updates
+                // never recompose GubCamExpressiveScreen or LiveCameraPreviewCard)
                 CalmAudioVuBar(
                     strings = strings,
-                    peakDbfs = vuPeakDbfs,
+                    peakDbfsProvider = { if (micActive) audioStatsProvider().peakDbfs else -96f },
                     isStreaming = micActive,
                     localMuted = state.localMuted,
                     remoteMuted = state.remoteMuted,
@@ -570,6 +572,21 @@ internal fun GubCamExpressiveScreen(
     }
 }
 
+private fun applySurfaceFrameRate(surface: Surface, fps: Int) {
+    val targetHz = if (fps >= 50) 60f else 30f
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                targetHz,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }
+    } catch (_: Throwable) {}
+}
+
 private data class PreviewTransformParams(
     val width: Int,
     val height: Int,
@@ -580,13 +597,50 @@ private data class PreviewTransformParams(
 )
 
 @Composable
+private fun CameraTelemetryPill(
+    statusBadgeText: String,
+    badgeBg: Color,
+    isLiveConnected: Boolean,
+    videoWidth: Int,
+    videoHeight: Int,
+    streamStatsProvider: () -> StreamStats,
+) {
+    val streamStats = streamStatsProvider()
+    Surface(
+        shape = CircleShape,
+        color = badgeBg,
+    ) {
+        val brText = if (streamStats.bitrateKbps > 0) {
+            if (streamStats.bitrateKbps >= 1000) {
+                " · ${"%.1f".format(streamStats.bitrateKbps / 1000f)} Mbps"
+            } else {
+                " · ${streamStats.bitrateKbps} kbps"
+            }
+        } else {
+            ""
+        }
+        Text(
+            text = if (isLiveConnected) {
+                "$statusBadgeText · ${videoWidth}×${videoHeight} · ${"%.0f".format(streamStats.measuredFps)} FPS$brText"
+            } else {
+                statusBadgeText
+            },
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
 private fun LiveCameraPreviewCard(
     state: UiState,
-    streamStats: StreamStats,
+    streamStatsProvider: () -> StreamStats,
     strings: GubCamStrings,
     isLiveConnected: Boolean,
     waitingForConnection: Boolean,
-    onPreviewSurfaceChanged: (Surface?) -> Unit,
+    onPreviewSurfaceChanged: (Surface?, SurfaceTexture?) -> Unit,
     onSelectCameraId: (String) -> Unit,
     onSelectVideoFormat: (width: Int, height: Int, fps: Int, bitrateKbps: Int, useHevc: Boolean) -> Unit,
     onRotate: () -> Unit,
@@ -633,8 +687,18 @@ private fun LiveCameraPreviewCard(
         label = "preview_height",
     )
 
-    val (previewBufW, previewBufH) = remember(activeLens, state.videoWidth, state.videoHeight) {
-        CameraCapabilitiesHelper.choosePreviewBufferSize(activeLens, state.videoWidth, state.videoHeight)
+    val (previewBufW, previewBufH) = remember(
+        activeLens,
+        state.videoWidth,
+        state.videoHeight,
+        state.previewBufWidth,
+        state.previewBufHeight,
+    ) {
+        if (state.previewBufWidth > 0 && state.previewBufHeight > 0) {
+            state.previewBufWidth to state.previewBufHeight
+        } else {
+            CameraCapabilitiesHelper.choosePreviewBufferSize(activeLens, state.videoWidth, state.videoHeight)
+        }
     }
     val latestTransform by rememberUpdatedState(
         PreviewTransformParams(
@@ -647,38 +711,24 @@ private fun LiveCameraPreviewCard(
         ),
     )
 
+    val useHardwareSurfaceView = state.rotationDeg == 0 && !state.mirrorX && !state.mirrorY
+    var activeBoundSurface by remember { mutableStateOf<Surface?>(null) }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Optional telemetry pill placed ABOVE the video preview (never overlaps the camera image)
+        // Optional telemetry pill placed ABOVE the video preview (isolated scope so 1 Hz stats never recompose preview)
         if (state.showTelemetry) {
-            Surface(
-                shape = CircleShape,
-                color = badgeBg,
-            ) {
-                val brText = if (streamStats.bitrateKbps > 0) {
-                    if (streamStats.bitrateKbps >= 1000) {
-                        " · ${"%.1f".format(streamStats.bitrateKbps / 1000f)} Mbps"
-                    } else {
-                        " · ${streamStats.bitrateKbps} kbps"
-                    }
-                } else {
-                    ""
-                }
-                Text(
-                    text = if (isLiveConnected) {
-                        "$statusBadgeText · ${state.videoWidth}×${state.videoHeight} · ${"%.0f".format(streamStats.measuredFps)} FPS$brText"
-                    } else {
-                        statusBadgeText
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            CameraTelemetryPill(
+                statusBadgeText = statusBadgeText,
+                badgeBg = badgeBg,
+                isLiveConnected = isLiveConnected,
+                videoWidth = state.videoWidth,
+                videoHeight = state.videoHeight,
+                streamStatsProvider = streamStatsProvider,
+            )
         }
 
         Box(
@@ -708,92 +758,139 @@ private fun LiveCameraPreviewCard(
                 color = Color(0xFF0B0E13),
             ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            val cornerPx = 24f * ctx.resources.displayMetrics.density
-                            outlineProvider = object : ViewOutlineProvider() {
-                                override fun getOutline(view: View, outline: Outline) {
-                                    outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
-                                }
-                            }
-                            clipToOutline = true
-                            var activeSurface: Surface? = null
-                            var reapplyTransformOnNextFrame = false
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    val t = latestTransform
-                                    st.setDefaultBufferSize(t.width, t.height)
-                                    this@apply.tag = t.width to t.height
-                                    reapplyTransformOnNextFrame = true
-                                    invalidateOutline()
-                                    applyPreviewTransform(
-                                        this@apply,
-                                        w,
-                                        h,
-                                        t.width,
-                                        t.height,
-                                        t.sensorRotDeg,
-                                        t.rotationDeg,
-                                        t.mirrorX,
-                                        t.mirrorY,
-                                    )
-                                    post {
-                                        if (width > 0 && height > 0) {
-                                            val pt = latestTransform
-                                            applyPreviewTransform(
-                                                this@apply,
-                                                width,
-                                                height,
-                                                pt.width,
-                                                pt.height,
-                                                pt.sensorRotDeg,
-                                                pt.rotationDeg,
-                                                pt.mirrorX,
-                                                pt.mirrorY,
-                                            )
+                if (useHardwareSurfaceView) {
+                    val latestFps by rememberUpdatedState(state.videoFps)
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            SurfaceView(ctx).apply {
+                                setZOrderOnTop(false)
+                                setZOrderMediaOverlay(false)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    val cornerPx = 24f * ctx.resources.displayMetrics.density
+                                    outlineProvider = object : ViewOutlineProvider() {
+                                        override fun getOutline(view: View, outline: Outline) {
+                                            outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
                                         }
                                     }
-                                    activeSurface?.release()
-                                    val surf = Surface(st)
-                                    activeSurface = surf
-                                    onPreviewSurfaceChanged(surf)
+                                    clipToOutline = true
                                 }
-
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    val t = latestTransform
-                                    reapplyTransformOnNextFrame = true
-                                    invalidateOutline()
-                                    applyPreviewTransform(
-                                        this@apply,
-                                        w,
-                                        h,
-                                        t.width,
-                                        t.height,
-                                        t.sensorRotDeg,
-                                        t.rotationDeg,
-                                        t.mirrorX,
-                                        t.mirrorY,
-                                    )
-                                }
-
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    onPreviewSurfaceChanged(null)
-                                    activeSurface?.release()
-                                    activeSurface = null
-                                    this@apply.tag = null
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                                    if (reapplyTransformOnNextFrame && width > 0 && height > 0) {
-                                        reapplyTransformOnNextFrame = false
+                                val t0 = latestTransform
+                                holder.setFixedSize(t0.width, t0.height)
+                                tag = Triple(t0.width, t0.height, latestFps)
+                                holder.addCallback(object : SurfaceHolder.Callback {
+                                    override fun surfaceCreated(h: SurfaceHolder) {
                                         val t = latestTransform
+                                        h.setFixedSize(t.width, t.height)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            invalidateOutline()
+                                        }
+                                        val surf = h.surface
+                                        applySurfaceFrameRate(surf, latestFps)
+                                        activeBoundSurface = surf
+                                        onPreviewSurfaceChanged(surf, null)
+                                    }
+
+                                    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            invalidateOutline()
+                                        }
+                                    }
+
+                                    override fun surfaceDestroyed(h: SurfaceHolder) {
+                                        if (activeBoundSurface === h.surface) {
+                                            activeBoundSurface = null
+                                            onPreviewSurfaceChanged(null, null)
+                                        }
+                                    }
+                                })
+                            }
+                        },
+                        update = { sv ->
+                            val desired = Triple(previewBufW, previewBufH, state.videoFps)
+                            if (sv.tag != desired) {
+                                val prev = sv.tag as? Triple<*, *, *>
+                                sv.tag = desired
+                                if (prev?.first != previewBufW || prev?.second != previewBufH) {
+                                    sv.holder.setFixedSize(previewBufW, previewBufH)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        sv.invalidateOutline()
+                                    }
+                                }
+                                val surf = sv.holder.surface
+                                if (surf != null && surf.isValid) {
+                                    applySurfaceFrameRate(surf, state.videoFps)
+                                }
+                            }
+                        },
+                    )
+                } else {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                val cornerPx = 24f * ctx.resources.displayMetrics.density
+                                outlineProvider = object : ViewOutlineProvider() {
+                                    override fun getOutline(view: View, outline: Outline) {
+                                        outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                                    }
+                                }
+                                clipToOutline = true
+                                var activeSurface: Surface? = null
+                                var reapplyTransformOnNextFrame = false
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        val t = latestTransform
+                                        st.setDefaultBufferSize(t.width, t.height)
+                                        this@apply.tag = t.width to t.height
+                                        reapplyTransformOnNextFrame = true
+                                        invalidateOutline()
                                         applyPreviewTransform(
                                             this@apply,
-                                            width,
-                                            height,
+                                            w,
+                                            h,
+                                            t.width,
+                                            t.height,
+                                            t.sensorRotDeg,
+                                            t.rotationDeg,
+                                            t.mirrorX,
+                                            t.mirrorY,
+                                        )
+                                        post {
+                                            if (width > 0 && height > 0) {
+                                                val pt = latestTransform
+                                                applyPreviewTransform(
+                                                    this@apply,
+                                                    width,
+                                                    height,
+                                                    pt.width,
+                                                    pt.height,
+                                                    pt.sensorRotDeg,
+                                                    pt.rotationDeg,
+                                                    pt.mirrorX,
+                                                    pt.mirrorY,
+                                                )
+                                            }
+                                        }
+                                        activeSurface?.release()
+                                        val surf = Surface(st)
+                                        activeSurface = surf
+                                        activeBoundSurface = surf
+                                        onPreviewSurfaceChanged(surf, st)
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        val t = latestTransform
+                                        // AOSP TextureView.onSizeChanged() overwrites defaultBufferSize with portrait
+                                        // view pixel dimensions; immediately restore the HAL-matched landscape buffer.
+                                        st.setDefaultBufferSize(t.width, t.height)
+                                        this@apply.tag = t.width to t.height
+                                        reapplyTransformOnNextFrame = true
+                                        invalidateOutline()
+                                        applyPreviewTransform(
+                                            this@apply,
+                                            w,
+                                            h,
                                             t.width,
                                             t.height,
                                             t.sensorRotDeg,
@@ -802,32 +899,70 @@ private fun LiveCameraPreviewCard(
                                             t.mirrorY,
                                         )
                                     }
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        if (activeBoundSurface === activeSurface) {
+                                            activeBoundSurface = null
+                                            onPreviewSurfaceChanged(null, null)
+                                        }
+                                        activeSurface?.release()
+                                        activeSurface = null
+                                        this@apply.tag = null
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                        if (reapplyTransformOnNextFrame && width > 0 && height > 0) {
+                                            reapplyTransformOnNextFrame = false
+                                            val t = latestTransform
+                                            applyPreviewTransform(
+                                                this@apply,
+                                                width,
+                                                height,
+                                                t.width,
+                                                t.height,
+                                                t.sensorRotDeg,
+                                                t.rotationDeg,
+                                                t.mirrorX,
+                                                t.mirrorY,
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    },
-                    update = { tv ->
-                        if (tv.width > 0 && tv.height > 0) {
-                            val desiredSize = previewBufW to previewBufH
-                            if (tv.tag != desiredSize) {
-                                tv.tag = desiredSize
-                                tv.surfaceTexture?.setDefaultBufferSize(previewBufW, previewBufH)
+                        },
+                        update = { tv ->
+                            if (tv.width > 0 && tv.height > 0) {
+                                val desiredKey = listOf(
+                                    tv.width,
+                                    tv.height,
+                                    previewBufW,
+                                    previewBufH,
+                                    state.sensorRotDeg,
+                                    state.rotationDeg,
+                                    state.mirrorX,
+                                    state.mirrorY,
+                                )
+                                if (tv.tag != desiredKey) {
+                                    tv.tag = desiredKey
+                                    tv.surfaceTexture?.setDefaultBufferSize(previewBufW, previewBufH)
+                                    tv.invalidateOutline()
+                                    applyPreviewTransform(
+                                        tv,
+                                        tv.width,
+                                        tv.height,
+                                        previewBufW,
+                                        previewBufH,
+                                        state.sensorRotDeg,
+                                        state.rotationDeg,
+                                        state.mirrorX,
+                                        state.mirrorY,
+                                    )
+                                }
                             }
-                            tv.invalidateOutline()
-                            applyPreviewTransform(
-                                tv,
-                                tv.width,
-                                tv.height,
-                                previewBufW,
-                                previewBufH,
-                                state.sensorRotDeg,
-                                state.rotationDeg,
-                                state.mirrorX,
-                                state.mirrorY,
-                            )
-                        }
-                    },
-                )
+                        },
+                    )
+                }
 
                 // Sleek Privacy Shield overlay (mirrors Windows host redesign)
                 androidx.compose.animation.AnimatedVisibility(
@@ -842,6 +977,9 @@ private fun LiveCameraPreviewCard(
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -864,11 +1002,13 @@ private fun LiveCameraPreviewCard(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White.copy(alpha = 0.92f),
+                                textAlign = TextAlign.Center,
                             )
                             Text(
                                 text = strings.privacySubtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.62f),
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
@@ -1336,7 +1476,7 @@ private fun TopAppHeader(
 private fun HeroStatusCard(
     mode: StreamOperatingMode,
     state: UiState,
-    streamStats: StreamStats,
+    streamStatsProvider: () -> StreamStats,
     strings: GubCamStrings,
     isLiveConnected: Boolean,
     waitingForConnection: Boolean,
@@ -1374,7 +1514,7 @@ private fun HeroStatusCard(
     }
 
     val statusTitle = resolveDisplayStatus(state, strings)
-    val subtitleLine = resolveHeroSubtitle(mode, state, streamStats, strings, isLiveConnected, waitingForConnection)
+    val subtitleLine = resolveHeroSubtitle(mode, state, streamStatsProvider(), strings, isLiveConnected, waitingForConnection)
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -1441,11 +1581,12 @@ private fun HeroStatusCard(
 @Composable
 private fun CalmAudioVuBar(
     strings: GubCamStrings,
-    peakDbfs: Float,
+    peakDbfsProvider: () -> Float,
     isStreaming: Boolean,
     localMuted: Boolean,
     remoteMuted: Boolean,
 ) {
+    val peakDbfs = peakDbfsProvider()
     val effectiveMuted = localMuted || remoteMuted
     val active = isStreaming && !effectiveMuted
     val emphasized = isStreaming
@@ -1469,28 +1610,29 @@ private fun CalmAudioVuBar(
         }
     }
 
-    var peakHold by remember { mutableFloatStateOf(0f) }
+    val peakHoldState = remember { mutableFloatStateOf(0f) }
     var peakHoldSetMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(rawNorm, active) {
         if (!active) {
-            peakHold = 0f
+            peakHoldState.floatValue = 0f
             peakHoldSetMs = 0L
-        } else if (rawNorm >= peakHold) {
-            peakHold = rawNorm
+        } else if (rawNorm >= peakHoldState.floatValue) {
+            peakHoldState.floatValue = rawNorm
             peakHoldSetMs = SystemClock.elapsedRealtime()
         }
     }
-    LaunchedEffect(active, peakHold > 0.01f) {
+    LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
         var lastTickMs = SystemClock.elapsedRealtime()
-        while (peakHold > 0.01f) {
+        while (true) {
             delay(33L)
             val nowMs = SystemClock.elapsedRealtime()
             val dtSec = ((nowMs - lastTickMs).coerceAtLeast(1L)) / 1000f
             lastTickMs = nowMs
-            if (nowMs - peakHoldSetMs >= 450L) {
-                val decayed = (peakHold - 0.95f * dtSec).coerceAtLeast(barAnim.value)
-                peakHold = if (decayed < 0.01f) 0f else decayed
+            val curPeak = peakHoldState.floatValue
+            if (curPeak > 0.01f && nowMs - peakHoldSetMs >= 450L) {
+                val decayed = (curPeak - 0.95f * dtSec).coerceAtLeast(barAnim.value)
+                peakHoldState.floatValue = if (decayed < 0.01f) 0f else decayed
             }
         }
     }
@@ -1561,7 +1703,6 @@ private fun CalmAudioVuBar(
     val nominalColor = MaterialTheme.colorScheme.tertiary
     val clipColor = MaterialTheme.colorScheme.error
     val hotColor = Color(0xFFFFB300)
-    val smoothNorm = barAnim.value
 
     Surface(
         modifier = Modifier
@@ -1610,6 +1751,10 @@ private fun CalmAudioVuBar(
                     .fillMaxWidth()
                     .height(10.dp),
             ) {
+                // Read animated states inside DrawScope so 60 Hz bar/peak animation only redraws Canvas
+                // without recomposing CalmAudioVuBar or the surrounding screen.
+                val smoothNorm = barAnim.value
+                val peakHold = peakHoldState.floatValue
                 val radius = CornerRadius(size.height / 2f, size.height / 2f)
                 drawRoundRect(
                     color = trackColor,

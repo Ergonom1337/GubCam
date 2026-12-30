@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -82,6 +83,8 @@ internal data class UiState(
     val videoFps: Int = 30,
     val videoBitrateKbps: Int = 0, // 0 = Auto
     val useHevc: Boolean = false,
+    val previewBufWidth: Int = 0,
+    val previewBufHeight: Int = 0,
     val sensorRotDeg: Int = 90,
     val isFrontCamera: Boolean = false,
     val privacyShield: Boolean = false,
@@ -110,8 +113,91 @@ class MainActivity : ComponentActivity() {
     private var mediaProjectionPromptPending = false
     private var screenProjectionNeedsRestart = false
     private var modeBeforeScreenPrompt: StreamOperatingMode? = null
+    private var usbScrcpyHandoffPending = false
+    private val usbScrcpyHandoffTimeoutRunnable = Runnable {
+        if (usbScrcpyHandoffPending && !uiState.externalUsbScrcpy) {
+            usbScrcpyHandoffPending = false
+            stopStreaming()
+        }
+    }
+    private var appliedPreferredRefreshHz: Float = -1f
+    private var cached60HzDisplayModeId: Int? = null
+    private val settleRefreshRate60Runnable = Runnable {
+        if (!uiState.settingsSheetOpen && !uiState.qrSheetOpen) {
+            setWindowPreferredRefreshRate(60f)
+        }
+    }
+
+    private fun resolve60HzDisplayModeId(): Int {
+        cached60HzDisplayModeId?.let { return it }
+        val modeId = try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            }
+            val cur = disp?.mode
+            val modes = disp?.supportedModes
+            val match = if (cur != null && modes != null) {
+                modes.filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                    .minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+                    ?.takeIf { kotlin.math.abs(it.refreshRate - 60f) <= 2.5f }
+            } else {
+                null
+            }
+            match?.modeId ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+        cached60HzDisplayModeId = modeId
+        return modeId
+    }
+
+    private fun setWindowPreferredRefreshRate(hz: Float) {
+        if (appliedPreferredRefreshHz == hz) return
+        appliedPreferredRefreshHz = hz
+        try {
+            val lp = window.attributes
+            val targetModeId = if (hz in 58f..62f) resolve60HzDisplayModeId() else 0
+            if (lp.preferredRefreshRate != hz || lp.preferredDisplayModeId != targetModeId) {
+                lp.preferredRefreshRate = hz
+                lp.preferredDisplayModeId = targetModeId
+                window.attributes = lp
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun boostRefreshRateTemporarily(settleDelayMs: Long = 750L) {
+        mainHandler.removeCallbacks(settleRefreshRate60Runnable)
+        setWindowPreferredRefreshRate(0f)
+        if (!uiState.settingsSheetOpen && !uiState.qrSheetOpen) {
+            mainHandler.postDelayed(settleRefreshRate60Runnable, settleDelayMs)
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean {
+        when (ev?.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN,
+            android.view.MotionEvent.ACTION_MOVE,
+            -> {
+                mainHandler.removeCallbacks(settleRefreshRate60Runnable)
+                setWindowPreferredRefreshRate(0f)
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL,
+            -> {
+                if (!uiState.settingsSheetOpen && !uiState.qrSheetOpen) {
+                    mainHandler.removeCallbacks(settleRefreshRate60Runnable)
+                    mainHandler.postDelayed(settleRefreshRate60Runnable, 750L)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
     private var healthMonitor: DeviceHealthMonitor? = null
     private var currentPreviewSurface: Surface? = null
+    private var currentPreviewSurfaceTexture: SurfaceTexture? = null
 
     @Volatile
     private var lastMeasuredFpsX10: Int = 0
@@ -120,8 +206,14 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var capsSentForConn: Boolean = false
     private var lastClipboardText: String = ""
+    // Remember user's preferred format separately from per-lens clamped format so switching
+    // Main (60 FPS) -> 30-FPS lens -> Main restores 60 FPS automatically.
+    private var preferredVideoWidth: Int = 1280
+    private var preferredVideoHeight: Int = 720
+    private var preferredVideoFps: Int = 30
     private var pendingPairIps: List<String> = emptyList()
     private var pendingPairPort: Int = DEFAULT_PORT
+    private var pendingPairToken: String = ""
     private var usbScrcpyReceiverRegistered = false
 
     private val usbScrcpyStateReceiver = object : android.content.BroadcastReceiver() {
@@ -130,6 +222,8 @@ class MainActivity : ComponentActivity() {
             android.util.Log.i("GubCamMain", "USB_SCRCPY_STATE active=$active")
             runOnUiThread {
                 if (active) {
+                    usbScrcpyHandoffPending = false
+                    mainHandler.removeCallbacks(usbScrcpyHandoffTimeoutRunnable)
                     if (uiState.isStreaming || uiState.isConnecting) {
                         stopStreaming()
                     }
@@ -143,7 +237,9 @@ class MainActivity : ComponentActivity() {
                         statusText = "Connected",
                         errorText = null,
                     )
-                    prefs.edit().putString("transport", TransportMode.USB_ADB.name).apply()
+                    prefs.edit()
+                        .putString("transport", TransportMode.USB_ADB.name)
+                        .apply()
                 } else {
                     if (uiState.externalUsbScrcpy) {
                         uiState = uiState.copy(
@@ -189,65 +285,79 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val data = result.data!!
             GubCamScreenService.onStopRequested = { runOnUiThread { stopStreaming() } }
-            val svcIntent = Intent(this, GubCamScreenService::class.java).apply {
-                action = GubCamScreenService.ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svcIntent)
-            } else {
-                startService(svcIntent)
-            }
-            mainHandler.postDelayed({
-                if (connectAttemptSeq.get() != attemptAtLaunch ||
-                    uiState.operatingMode != StreamOperatingMode.SCREEN_MIRROR ||
-                    !uiState.isStreaming
-                ) {
-                    stopService(Intent(this, GubCamScreenService::class.java))
-                    return@postDelayed
-                }
-                try {
-                    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    val mp = mpm.getMediaProjection(result.resultCode, data)
-                    if (mp != null) {
-                        screenStreamer?.stop()
-                        screenStreamer = ScreenProjectionStreamer(
-                            context = applicationContext,
-                            projection = mp,
-                            useHevc = uiState.useHevc,
-                            onStopped = {
-                                if (uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR && uiState.isStreaming) {
-                                    val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                                    if (!pm.isInteractive) {
-                                        // Screen turned off -> keep Wi-Fi session alive and auto-restart on wake!
-                                        screenStreamer = null
-                                        screenProjectionNeedsRestart = true
-                                    } else {
-                                        stopStreaming()
+            val startProjection: () -> Unit = {
+                mainHandler.post {
+                    if (connectAttemptSeq.get() != attemptAtLaunch ||
+                        uiState.operatingMode != StreamOperatingMode.SCREEN_MIRROR ||
+                        !uiState.isStreaming
+                    ) {
+                        stopService(Intent(this, GubCamScreenService::class.java))
+                        return@post
+                    }
+                    try {
+                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val mp = mpm.getMediaProjection(result.resultCode, data)
+                        if (mp != null) {
+                            screenStreamer?.stop()
+                            screenStreamer = ScreenProjectionStreamer(
+                                context = applicationContext,
+                                projection = mp,
+                                fps = 60,
+                                useHevc = uiState.useHevc,
+                                onStopped = {
+                                    if (uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR && uiState.isStreaming) {
+                                        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                                        if (!pm.isInteractive) {
+                                            screenStreamer = null
+                                            screenProjectionNeedsRestart = true
+                                        } else {
+                                            stopStreaming()
+                                        }
                                     }
-                                }
-                            },
-                        ).also { it.start(enableInternalAudio = true) }
-                        modeBeforeScreenPrompt = null
-                        mainHandler.removeCallbacks(scrcpyInputPollRunnable)
-                        mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
-                    } else {
-                        val msg = "MediaProjection returned null"
-                        GubCamLogger.e("MainActivity", msg)
+                                },
+                            ).also { it.start(enableInternalAudio = true) }
+                            modeBeforeScreenPrompt = null
+                            mainHandler.removeCallbacks(scrcpyInputPollRunnable)
+                            mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
+                        } else {
+                            val msg = "MediaProjection returned null"
+                            GubCamLogger.e("MainActivity", msg)
+                            stopService(Intent(this, GubCamScreenService::class.java))
+                            screenStreamer?.stop()
+                            screenStreamer = null
+                            handleScreenProjectionAborted(currentStrings().errScreenCaptureFailed(msg))
+                        }
+                    } catch (t: Throwable) {
+                        GubCamLogger.e("MainActivity", "Screen capture failed", t)
                         stopService(Intent(this, GubCamScreenService::class.java))
                         screenStreamer?.stop()
                         screenStreamer = null
-                        handleScreenProjectionAborted(currentStrings().errScreenCaptureFailed(msg))
+                        handleScreenProjectionAborted(
+                            currentStrings().errScreenCaptureFailed(GubCamLogger.formatThrowable(t)),
+                        )
+                    }
+                }
+            }
+            if (GubCamScreenService.isRunning) {
+                startProjection()
+            } else {
+                GubCamScreenService.onForegroundReady = startProjection
+                val svcIntent = Intent(this, GubCamScreenService::class.java).apply {
+                    action = GubCamScreenService.ACTION_START
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svcIntent)
+                    } else {
+                        startService(svcIntent)
                     }
                 } catch (t: Throwable) {
-                    GubCamLogger.e("MainActivity", "Screen capture failed", t)
-                    stopService(Intent(this, GubCamScreenService::class.java))
-                    screenStreamer?.stop()
-                    screenStreamer = null
+                    GubCamScreenService.onForegroundReady = null
                     handleScreenProjectionAborted(
                         currentStrings().errScreenCaptureFailed(GubCamLogger.formatThrowable(t)),
                     )
                 }
-            }, 150L)
+            }
         } else {
             GubCamLogger.w("MainActivity", "Screen capture permission denied by user")
             stopService(Intent(this, GubCamScreenService::class.java))
@@ -277,6 +387,19 @@ class MainActivity : ComponentActivity() {
                 false
             }
             if (remoteDisc) {
+                if (uiState.transport == TransportMode.USB_ADB &&
+                    uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR
+                ) {
+                    // PC is upgrading this USB session to native ADB scrcpy; hold
+                    // "Waiting for USB host..." briefly until USB_SCRCPY_STATE arrives
+                    // so the UI transitions cleanly without flashing the idle screen.
+                    usbScrcpyHandoffPending = true
+                    mainHandler.removeCallbacks(usbScrcpyHandoffTimeoutRunnable)
+                    mainHandler.postDelayed(usbScrcpyHandoffTimeoutRunnable, 4000L)
+                    uiState = uiState.copy(statusText = "Waiting for USB host...")
+                    ioExecutor.execute { NativeBridge.disconnect() }
+                    return
+                }
                 stopStreaming()
                 return
             }
@@ -306,6 +429,9 @@ class MainActivity : ComponentActivity() {
                     2 -> applyOperatingMode(StreamOperatingMode.AUDIO_ONLY, notifyHost = false)
                     3 -> applyOperatingMode(StreamOperatingMode.SCREEN_MIRROR, notifyHost = false)
                 }
+                if (uiState.operatingMode == StreamOperatingMode.CAMERA_AUDIO && cameraStreamer == null) {
+                    activatePipelinesForMode(StreamOperatingMode.CAMERA_AUDIO)
+                }
                 val requestedCodec = try { NativeBridge.takeRequestedAudioCodec() } catch (_: Throwable) { 0 }
                 when (requestedCodec) {
                     1 -> applyAudioCodec(AudioCodecOption.PCM_48K)
@@ -316,6 +442,15 @@ class MainActivity : ComponentActivity() {
             } else {
                 capsSentForConn = false
                 if (uiState.transport == TransportMode.USB_ADB) {
+                    if (uiState.operatingMode == StreamOperatingMode.CAMERA_AUDIO &&
+                        (cameraStreamer != null || inProcessAudioStreamer != null)
+                    ) {
+                        GubCamCameraService.stop(applicationContext)
+                        cameraStreamer?.stop()
+                        cameraStreamer = null
+                        inProcessAudioStreamer?.stop()
+                        inProcessAudioStreamer = null
+                    }
                     if (uiState.statusText != "Waiting for USB host...") {
                         uiState = uiState.copy(statusText = "Waiting for USB host...")
                     }
@@ -331,14 +466,31 @@ class MainActivity : ComponentActivity() {
                             }
                             val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
                             val port = uiState.hostPort.toIntOrNull() ?: DEFAULT_PORT
-                            val ok = NativeBridge.connectWifi("127.0.0.1", port, devName)
+                            // Probe TCP reachability in Java BEFORE calling NativeBridge.connectWifi()
+                            // so failed probes never reset/destroy an active USB abstract listener (EADDRINUSE).
+                            val reachable = try {
+                                java.net.Socket().use { s ->
+                                    s.connect(java.net.InetSocketAddress("127.0.0.1", port), 150)
+                                }
+                                true
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            val ok = if (reachable) {
+                                NativeBridge.connectWifi("127.0.0.1", port, devName)
+                            } else {
+                                false
+                            }
                             if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
                                 if (ok) NativeBridge.disconnect()
                                 mainHandler.post { reconnecting.set(false) }
                                 return@execute
                             }
                             if (!ok) {
-                                NativeBridge.startUsbListener(devName)
+                                // Only ensure listener is running; don't churn unnecessarily if already bound.
+                                if (!NativeBridge.isConnected()) {
+                                    NativeBridge.startUsbListener(devName)
+                                }
                             } else {
                                 NativeBridge.sendOperatingMode(modeSnap, true)
                                 NativeBridge.sendMuteState(mutedSnap)
@@ -364,7 +516,11 @@ class MainActivity : ComponentActivity() {
                                 mainHandler.post { reconnecting.set(false) }
                                 return@execute
                             }
-                            val ok = NativeBridge.connectWifi(host, port, devName)
+                            val ok = if (pendingPairToken.isNotEmpty()) {
+                                NativeBridge.connectWifiWithToken(host, port, devName, pendingPairToken)
+                            } else {
+                                NativeBridge.connectWifi(host, port, devName)
+                            }
                             if (connectAttemptSeq.get() != attemptId || userStopped.get()) {
                                 if (ok) NativeBridge.disconnect()
                                 mainHandler.post { reconnecting.set(false) }
@@ -453,14 +609,28 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            androidx.compose.runtime.LaunchedEffect(
+                uiState.operatingMode,
+                uiState.isStreaming,
+                uiState.settingsSheetOpen,
+                uiState.qrSheetOpen,
+                uiState.oledBlackoutActive,
+            ) {
+                if (uiState.settingsSheetOpen || uiState.qrSheetOpen) {
+                    mainHandler.removeCallbacks(settleRefreshRate60Runnable)
+                    setWindowPreferredRefreshRate(0f)
+                } else {
+                    boostRefreshRateTemporarily(650L)
+                }
+            }
             GubCamExpressiveTheme(
                 preference = uiState.themePreference,
                 darkSystemBarsOverride = if (uiState.oledBlackoutActive) false else null,
             ) {
                 GubCamExpressiveScreen(
                     state = uiState,
-                    streamStats = liveStreamStats,
-                    audioStats = liveAudioStats,
+                    streamStatsProvider = { liveStreamStats },
+                    audioStatsProvider = { liveAudioStats },
                     onLanguageChange = { lang ->
                         uiState = uiState.copy(language = lang)
                         prefs.edit().putString("lang", lang.name).apply()
@@ -550,14 +720,15 @@ class MainActivity : ComponentActivity() {
                     onPermissionError = { msg ->
                         uiState = uiState.copy(errorText = msg)
                     },
-                    onPreviewSurfaceChanged = { surface ->
+                    onPreviewSurfaceChanged = { surface, surfaceTexture ->
                         currentPreviewSurface = surface
+                        currentPreviewSurfaceTexture = surfaceTexture
                         if (surface != null && uiState.isStreaming &&
                             uiState.operatingMode == StreamOperatingMode.CAMERA_AUDIO && !uiState.qrSheetOpen
                         ) {
-                            ensureCameraStreamerObject().setPreviewSurface(surface)
+                            ensureCameraStreamerObject().setPreviewSurface(surface, surfaceTexture)
                         } else {
-                            cameraStreamer?.setPreviewSurface(null)
+                            cameraStreamer?.setPreviewSurface(null, null)
                         }
                     },
                     onSelectCameraId = { camId -> selectCameraById(camId) },
@@ -647,10 +818,13 @@ class MainActivity : ComponentActivity() {
                 stopStreaming()
             }
             uiState = uiState.copy(
+                externalUsbScrcpy = true,
                 transport = TransportMode.USB_ADB,
                 operatingMode = StreamOperatingMode.SCREEN_MIRROR,
                 audioCodec = AudioCodecOption.PCM_48K,
-                statusText = "USB ADB screen mirror active",
+                isConnecting = false,
+                isStreaming = false,
+                statusText = "Connected",
                 errorText = null,
             )
             prefs.edit().putString("transport", TransportMode.USB_ADB.name).apply()
@@ -668,17 +842,22 @@ class MainActivity : ComponentActivity() {
         }
 
         val prevTransport = uiState.transport
+        val prevMode = uiState.operatingMode
+        val liveUsbSwitch = autoStart &&
+            uiState.isStreaming &&
+            prevTransport == TransportMode.USB_ADB &&
+            NativeBridge.isConnected()
         uiState = uiState.copy(
             transport = TransportMode.USB_ADB,
-            operatingMode = targetMode,
+            operatingMode = if (liveUsbSwitch) prevMode else targetMode,
             audioCodec = AudioCodecOption.PCM_48K,
             errorText = null,
         )
         prefs.edit().putString("transport", TransportMode.USB_ADB.name).apply()
 
         if (autoStart) {
-            if (uiState.isStreaming && prevTransport == TransportMode.USB_ADB && NativeBridge.isConnected()) {
-                if (uiState.operatingMode != targetMode) {
+            if (liveUsbSwitch) {
+                if (prevMode != targetMode) {
                     applyOperatingMode(targetMode, notifyHost = true)
                 }
             } else if (uiState.isStreaming || uiState.isConnecting) {
@@ -722,6 +901,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        boostRefreshRateTemporarily(650L)
         lanDiscovery?.probeNow()
         val a11y = GubCamAccessibilityService.instance != null
         val adbOn = isUsbDebuggingEnabled()
@@ -735,7 +915,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 cameraStreamer?.ensureAlive()
             }
-        } else if (screenProjectionNeedsRestart && uiState.isStreaming && uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR && uiState.transport != TransportMode.USB_ADB) {
+        } else if (screenProjectionNeedsRestart && !mediaProjectionPromptPending && uiState.isStreaming && uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR && uiState.transport != TransportMode.USB_ADB) {
             screenProjectionNeedsRestart = false
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjectionPromptPending = true
@@ -759,6 +939,9 @@ class MainActivity : ComponentActivity() {
         val savedW = prefs.getInt("videoWidth", 1280)
         val savedH = prefs.getInt("videoHeight", 720)
         val savedFps = prefs.getInt("videoFps", 30)
+        preferredVideoWidth = prefs.getInt("prefVideoWidth", savedW)
+        preferredVideoHeight = prefs.getInt("prefVideoHeight", savedH)
+        preferredVideoFps = prefs.getInt("prefVideoFps", savedFps)
         val savedBr = prefs.getInt("videoBitrateKbps", 0)
         val savedHevc = prefs.getBoolean("useHevc", false)
         val savedTelemetry = prefs.getBoolean("showTelemetry", true)
@@ -831,12 +1014,20 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             },
+            onPreviewBufferSizeChanged = { bw, bh ->
+                runOnUiThread {
+                    if (uiState.previewBufWidth != bw || uiState.previewBufHeight != bh) {
+                        uiState = uiState.copy(previewBufWidth = bw, previewBufHeight = bh)
+                    }
+                }
+            },
             onStateChanged = { camId, w, h, fps, hevc, brKbps, rot, mx, my, zoom, torch, sensorRot, isFront, privacy ->
                 runOnUiThread {
                     if (uiState.sensorRotDeg != sensorRot || uiState.isFrontCamera != isFront ||
-                        uiState.privacyShield != privacy
+                        uiState.privacyShield != privacy || uiState.videoFps != fps
                     ) {
                         uiState = uiState.copy(
+                            videoFps = fps,
                             sensorRotDeg = sensorRot,
                             isFrontCamera = isFront,
                             privacyShield = privacy,
@@ -876,7 +1067,7 @@ class MainActivity : ComponentActivity() {
                     s.videoWidth,
                     s.videoHeight,
                     s.videoFps,
-                    false,
+                    s.useHevc,
                     s.videoBitrateKbps,
                     s.rotationDeg,
                     s.mirrorX,
@@ -929,45 +1120,58 @@ class MainActivity : ComponentActivity() {
     private fun selectCameraById(camId: String) {
         val (clampedW, clampedH, clampedFps) = clampFormatForLens(
             camId,
-            uiState.videoWidth,
-            uiState.videoHeight,
-            uiState.videoFps,
+            preferredVideoWidth,
+            preferredVideoHeight,
+            preferredVideoFps,
         )
-        val formatChanged = clampedW != uiState.videoWidth ||
-            clampedH != uiState.videoHeight ||
-            clampedFps != uiState.videoFps
         android.util.Log.i(
             "GubCamMain",
-            "selectCameraById($camId) format=${uiState.videoWidth}x${uiState.videoHeight}@${uiState.videoFps} -> ${clampedW}x${clampedH}@${clampedFps}",
+            "selectCameraById($camId) pref=${preferredVideoWidth}x${preferredVideoHeight}@$preferredVideoFps -> active=${clampedW}x${clampedH}@$clampedFps",
         )
         uiState = uiState.copy(
             activeCameraId = camId,
             videoWidth = clampedW,
             videoHeight = clampedH,
             videoFps = clampedFps,
+            previewBufWidth = 0,
+            previewBufHeight = 0,
         )
-        val ed = prefs.edit().putString("cameraId", camId)
-        if (formatChanged) {
-            ed.putInt("videoWidth", clampedW)
-                .putInt("videoHeight", clampedH)
-                .putInt("videoFps", clampedFps)
-        }
-        ed.apply()
+        // Persist cameraId and active fallback without overwriting preferredVideoWidth/Height/Fps.
+        prefs.edit()
+            .putString("cameraId", camId)
+            .putInt("videoWidth", clampedW)
+            .putInt("videoHeight", clampedH)
+            .putInt("videoFps", clampedFps)
+            .apply()
         cameraStreamer?.switchLensWithFormat(camId, clampedW, clampedH, clampedFps)
     }
 
     private fun applyVideoFormat(w: Int, h: Int, fps: Int, brKbps: Int, hevc: Boolean) {
+        val resChanged = w != uiState.videoWidth || h != uiState.videoHeight
+        val fpsChanged = fps != uiState.videoFps
+        if (resChanged) {
+            preferredVideoWidth = w
+            preferredVideoHeight = h
+        }
+        if (fpsChanged) {
+            preferredVideoFps = fps
+        }
         uiState = uiState.copy(
             videoWidth = w,
             videoHeight = h,
             videoFps = fps,
             videoBitrateKbps = brKbps,
             useHevc = hevc,
+            previewBufWidth = 0,
+            previewBufHeight = 0,
         )
         prefs.edit()
             .putInt("videoWidth", w)
             .putInt("videoHeight", h)
             .putInt("videoFps", fps)
+            .putInt("prefVideoWidth", preferredVideoWidth)
+            .putInt("prefVideoHeight", preferredVideoHeight)
+            .putInt("prefVideoFps", preferredVideoFps)
             .putInt("videoBitrateKbps", brKbps)
             .putBoolean("useHevc", hevc)
             .apply()
@@ -982,6 +1186,7 @@ class MainActivity : ComponentActivity() {
         val firstIp = config.ips.first()
         pendingPairIps = config.ips
         pendingPairPort = config.port
+        pendingPairToken = config.token
         val wasActive = uiState.isStreaming || uiState.isConnecting
         if (wasActive) {
             stopStreaming()
@@ -1012,13 +1217,21 @@ class MainActivity : ComponentActivity() {
         lanDiscovery = null
         stopControlPoll()
         stopHealthMonitor()
+        mainHandler.removeCallbacks(settleRefreshRate60Runnable)
+        mainHandler.removeCallbacks(usbScrcpyHandoffTimeoutRunnable)
         detachAudioServiceCallbacks()
         GubCamAccessibilityService.onConnectionChanged = null
+        GubCamScreenService.onStopRequested = null
+        GubCamScreenService.onForegroundReady = null
         if (isFinishing) {
             stopStreaming()
         } else {
+            GubCamCameraService.stop(applicationContext)
             cameraStreamer?.stop()
             cameraStreamer = null
+            screenStreamer?.stop()
+            screenStreamer = null
+            stopService(Intent(this, GubCamScreenService::class.java))
             inProcessAudioStreamer?.stop()
             inProcessAudioStreamer = null
         }
@@ -1123,6 +1336,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val transport = uiState.transport
+        // Pause LAN UDP broadcast discovery while streaming so 3.5s broadcasts/UI updates
+        // never contend with live Wi-Fi video or trigger periodic Compose recompositions.
+        lanDiscovery?.stop()
         val port = if (pendingPairIps.isNotEmpty()) pendingPairPort else (uiState.hostPort.toIntOrNull() ?: DEFAULT_PORT)
         val candidates = if (pendingPairIps.isNotEmpty()) {
             pendingPairIps.also { pendingPairIps = emptyList() }
@@ -1170,7 +1386,12 @@ class MainActivity : ComponentActivity() {
                         break
                     }
                     if (ip.isBlank()) continue
-                    if (NativeBridge.connectWifi(ip, port, deviceName)) {
+                    if (if (pendingPairToken.isNotEmpty()) {
+                            NativeBridge.connectWifiWithToken(ip, port, deviceName, pendingPairToken)
+                        } else {
+                            NativeBridge.connectWifi(ip, port, deviceName)
+                        }
+                    ) {
                         connectedIp = ip
                         success = true
                         break
@@ -1315,11 +1536,17 @@ class MainActivity : ComponentActivity() {
                     GubCamAudioService.stop(applicationContext)
                 }
 
+                // Wait for the USB PC host to connect before opening the camera/mic hardware
+                // so the UI shows the clean "Waiting for USB" placeholder card like other tabs.
+                if (uiState.transport == TransportMode.USB_ADB && !NativeBridge.isConnected()) {
+                    return
+                }
+
                 // Start camera+mic foreground service so opening Settings never kills the stream!
                 GubCamCameraService.start(applicationContext)
 
                 val video = ensureCameraStreamerObject()
-                video.setPreviewSurface(currentPreviewSurface)
+                video.setPreviewSurface(currentPreviewSurface, currentPreviewSurfaceTexture)
                 video.startEncoding()
 
                 if (inProcessAudioStreamer == null) {
@@ -1490,7 +1717,6 @@ class MainActivity : ComponentActivity() {
             cmd.startsWith("EV:") -> {
                 cmd.removePrefix("EV:").toFloatOrNull()?.let { cameraStreamer?.setExposure(it) }
             }
-            cmd.startsWith("WB:") -> cameraStreamer?.setWhiteBalance(cmd.removePrefix("WB:"))
             cmd.startsWith("ROT:") -> {
                 val parts = cmd.split(':')
                 val rot = parts.getOrNull(1)?.toIntOrNull() ?: 0
@@ -1595,11 +1821,20 @@ class MainActivity : ComponentActivity() {
         mediaProjectionPromptPending = false
         screenProjectionNeedsRestart = false
         modeBeforeScreenPrompt = null
+        usbScrcpyHandoffPending = false
+        mainHandler.removeCallbacks(usbScrcpyHandoffTimeoutRunnable)
         userStopped.set(true)
         reconnecting.set(false)
         capsSentForConn = false
         stopControlPoll()
         stopHealthMonitor()
+        lanDiscovery?.start()
+        GubCamScreenService.onForegroundReady = null
+        // Disconnect socket FIRST so any blocked native TX threads abort immediately
+        // before we join & release MediaCodec / AudioRecord (prevents UAF & stalls).
+        try {
+            NativeBridge.disconnect()
+        } catch (_: Throwable) {}
         GubCamCameraService.stop(applicationContext)
         // Always release camera hardware when stream stops so preview stays off while idle.
         cameraStreamer?.stop()
@@ -1612,7 +1847,6 @@ class MainActivity : ComponentActivity() {
         if (GubCamAudioServiceBus.isRunning.get()) {
             GubCamAudioService.stop(applicationContext)
         }
-        ioExecutor.execute { NativeBridge.disconnect() }
         liveStreamStats = StreamStats()
         liveAudioStats = AudioStats(
             localMuted = uiState.localMuted,

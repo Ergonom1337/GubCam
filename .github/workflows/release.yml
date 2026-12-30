@@ -39,19 +39,28 @@ jobs:
       - name: Compute version metadata
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            RAW="${{ inputs.version }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RAW="$INPUT_VERSION"
           else
-            RAW="${GITHUB_REF_NAME}"
+            RAW="$REF_NAME"
           fi
           VERSION="${RAW#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version string: $VERSION" >&2
+            exit 1
+          fi
           TAG="v${VERSION}"
           if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             MAJ="${BASH_REMATCH[1]}"
             MIN="${BASH_REMATCH[2]}"
             PAT="${BASH_REMATCH[3]}"
-            CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            # Force base-10 arithmetic so leading zeros (08, 09) never fail as octal.
+            CODE=$(( (10#$MAJ) * 10000 + (10#$MIN) * 100 + (10#$PAT) ))
             if (( CODE < 1 )); then CODE=1; fi
           else
             CODE=$(( GITHUB_RUN_NUMBER + 1 ))
@@ -145,7 +154,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p android-app/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o android-app/app/src/main/jniLibs build --release -p android-core
+          # NDK r27 defaults to 4 KB ELF alignment; enable 16 KB page alignment for Android 15/16.
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk -t arm64-v8a -t armeabi-v7a -o android-app/app/src/main/jniLibs build --release -p android-core
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
@@ -155,14 +166,18 @@ jobs:
       - name: Build Android release APK
         working-directory: android-app
         shell: bash
+        env:
+          APP_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           gradle :app:assembleRelease --no-daemon \
-            -PappVersionName="${{ steps.meta.outputs.version }}" \
-            -PappVersionCode="${{ steps.meta.outputs.version_code }}"
+            -PappVersionName="$APP_VERSION_NAME" \
+            -PappVersionCode="$APP_VERSION_CODE"
 
       - name: Align, sign, and verify release APK
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -175,20 +190,28 @@ jobs:
           UNSIGNED="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED="/tmp/gubcam-aligned.apk"
           KEYSTORE="/tmp/gubcam-release.jks"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED"' EXIT
           mkdir -p dist/android
           OUT_APK="dist/android/GubCam-${VERSION}-release.apk"
 
           if [[ -n "$KEYSTORE_B64" ]]; then
+            if [[ -z "$KEYSTORE_PASS" || -z "$KEY_ALIAS" ]]; then
+              echo "ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must be set when ANDROID_KEYSTORE_B64 is provided." >&2
+              exit 1
+            fi
             printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE"
-            KS_PASS="$KEYSTORE_PASS"
-            K_ALIAS="$KEY_ALIAS"
-            K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
+            export KS_PASS="$KEYSTORE_PASS"
+            export K_ALIAS="$KEY_ALIAS"
+            export K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
             echo "Using repository ANDROID_KEYSTORE_B64 secret for APK signing."
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            echo "Refusing to sign a tagged production release without ANDROID_KEYSTORE_B64." >&2
+            exit 1
           else
             echo "::warning::ANDROID_KEYSTORE_B64 secret is not set; generating ephemeral signing key (will NOT update over existing installs)."
-            KS_PASS="gubcam-ci-ephemeral"
-            K_ALIAS="gubcam"
-            K_PASS="$KS_PASS"
+            export KS_PASS="gubcam-ci-ephemeral"
+            export K_ALIAS="gubcam"
+            export K_PASS="$KS_PASS"
             keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$K_PASS" \
               -alias "$K_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 \
               -dname "CN=GubCam CI Build, O=GubCam, C=US"
@@ -197,16 +220,15 @@ jobs:
           "$ZIPALIGN" -f -P 16 4 "$UNSIGNED" "$ALIGNED"
           "$APKSIGNER" sign \
             --ks "$KEYSTORE" \
-            --ks-pass "pass:${KS_PASS}" \
+            --ks-pass env:KS_PASS \
             --ks-key-alias "$K_ALIAS" \
-            --key-pass "pass:${K_PASS}" \
+            --key-pass env:K_PASS \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$OUT_APK" \
             "$ALIGNED"
           "$APKSIGNER" verify --verbose "$OUT_APK"
-          rm -f "$KEYSTORE" "$ALIGNED"
           ls -lh "$OUT_APK"
 
       - name: Upload scrcpy-agent artifact
@@ -362,8 +384,8 @@ jobs:
           VERSION: ${{ needs.build-android-and-agent.outputs.version }}
         run: |
           awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
-            found && $0 ~ "^## \\[" { exit }
+            index($0, "## [" ver "]") == 1 { found=1; next }
+            found && index($0, "## [") == 1 { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md || true
           if [[ -s release-notes.md ]] && grep -q '[^[:space:]]' release-notes.md; then

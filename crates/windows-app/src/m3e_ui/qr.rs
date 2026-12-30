@@ -745,10 +745,15 @@ fn pseudo_entropy_bytes(len: usize, salt: u64) -> Vec<u8> {
     out
 }
 
-/// Generates a 16-byte URL-safe base64 session pairing token (zero external crates).
+/// Generates a 16-byte URL-safe base64 session pairing token using the OS CSPRNG.
 pub fn generate_random_token_b64url() -> String {
-    let bytes = pseudo_entropy_bytes(16, 0x4755_4243_414D_544B);
-    base64url_encode_nopad(&bytes)
+    match core_proto::crypto::random_nonce16() {
+        Ok(bytes) => base64url_encode_nopad(&bytes),
+        Err(_) => {
+            let bytes = pseudo_entropy_bytes(16, 0x4755_4243_414D_544B);
+            base64url_encode_nopad(&bytes)
+        }
+    }
 }
 
 /// Generates a 32-byte URL-safe base64 placeholder host public key for Stage 6 pairing preview.

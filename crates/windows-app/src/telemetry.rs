@@ -102,6 +102,41 @@ impl ThermalGuard {
         self.level
     }
 
+    /// Resets throttling state back to `Normal` (e.g. on device disconnect/reconnect).
+    pub fn reset(&mut self) {
+        self.level = ThrottleLevel::Normal;
+    }
+
+    /// Updates whether thermal throttling is enabled. If disabling while currently
+    /// throttled, returns restore commands to return the phone to its target profile.
+    pub fn set_enabled(&mut self, enabled: bool) -> Option<Vec<CameraControlCmd>> {
+        self.enabled = enabled;
+        if !enabled && self.level != ThrottleLevel::Normal {
+            self.level = ThrottleLevel::Normal;
+            return Some(vec![CameraControlCmd::SetStreamFormat {
+                width: self.target_width,
+                height: self.target_height,
+                fps: self.target_fps,
+                codec: self.target_codec,
+                bitrate_kbps: self.target_bitrate_kbps,
+            }]);
+        }
+        None
+    }
+
+    fn clamp_resolution_preserving_orientation(
+        width: u16,
+        height: u16,
+        max_long: u16,
+        max_short: u16,
+    ) -> (u16, u16) {
+        if width >= height {
+            (width.min(max_long), height.min(max_short))
+        } else {
+            (width.min(max_short), height.min(max_long))
+        }
+    }
+
     /// Evaluates current battery temperature (`°C`) and Android thermal status (`0..=6`).
     ///
     /// Returns `Some(commands)` only when the throttling level actually changes.
@@ -152,25 +187,45 @@ impl ThermalGuard {
                 bitrate_kbps: self.target_bitrate_kbps,
             }],
             ThrottleLevel::Moderate => {
-                let bitrate = (self.target_bitrate_kbps.saturating_mul(65) / 100)
-                    .max(800)
-                    .min(self.target_bitrate_kbps);
+                let bitrate = if self.target_bitrate_kbps == 0 {
+                    3500
+                } else {
+                    (self.target_bitrate_kbps.saturating_mul(65) / 100)
+                        .max(800)
+                        .min(self.target_bitrate_kbps)
+                };
+                let (w, h) = Self::clamp_resolution_preserving_orientation(
+                    self.target_width,
+                    self.target_height,
+                    1920,
+                    1080,
+                );
                 vec![CameraControlCmd::SetStreamFormat {
-                    width: self.target_width.min(1920),
-                    height: self.target_height.min(1080),
+                    width: w,
+                    height: h,
                     fps: self.target_fps.min(30),
                     codec: self.target_codec,
                     bitrate_kbps: bitrate,
                 }]
             }
             ThrottleLevel::Severe => {
-                let bitrate = (self.target_bitrate_kbps.saturating_mul(40) / 100)
-                    .max(500)
-                    .min(self.target_bitrate_kbps);
+                let bitrate = if self.target_bitrate_kbps == 0 {
+                    2000
+                } else {
+                    (self.target_bitrate_kbps.saturating_mul(40) / 100)
+                        .max(500)
+                        .min(self.target_bitrate_kbps)
+                };
+                let (w, h) = Self::clamp_resolution_preserving_orientation(
+                    self.target_width,
+                    self.target_height,
+                    1280,
+                    720,
+                );
                 vec![
                     CameraControlCmd::SetStreamFormat {
-                        width: self.target_width.min(1280),
-                        height: self.target_height.min(720),
+                        width: w,
+                        height: h,
                         fps: self.target_fps.min(30),
                         codec: self.target_codec,
                         bitrate_kbps: bitrate,
@@ -247,6 +302,34 @@ mod tests {
                 height: 1080,
                 fps: 60,
                 bitrate_kbps: 6000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn thermal_guard_preserves_portrait_and_handles_auto_bitrate_and_disable() {
+        let mut guard = ThermalGuard::new(1080, 1920, 60, 0, VideoCodec::H264, true);
+        let sev = guard.evaluate(44.5, 3).expect("should enter Severe");
+        assert!(matches!(
+            sev[0],
+            CameraControlCmd::SetStreamFormat {
+                width: 720,
+                height: 1280,
+                fps: 30,
+                bitrate_kbps: 2000,
+                ..
+            }
+        ));
+        let restore = guard.set_enabled(false).expect("disable must restore");
+        assert_eq!(guard.level(), ThrottleLevel::Normal);
+        assert!(matches!(
+            restore[0],
+            CameraControlCmd::SetStreamFormat {
+                width: 1080,
+                height: 1920,
+                fps: 60,
+                bitrate_kbps: 0,
                 ..
             }
         ));

@@ -114,14 +114,18 @@ class AudioMicStreamer(
         } catch (t: Throwable) {
             Log.w(TAG, "Error stopping AudioRecord", t)
         }
+        val t = captureThread
         try {
-            captureThread?.join(1_000L)
+            t?.join(1_500L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
         captureThread = null
-        releaseRecord(activeRecord)
-        activeRecord = null
+        // Let captureLoop()'s finally own releaseRecord() if it is still running.
+        if (t?.isAlive != true) {
+            releaseRecord(activeRecord)
+            activeRecord = null
+        }
     }
 
     private fun captureLoop() {
@@ -141,6 +145,11 @@ class AudioMicStreamer(
             return
         }
         activeRecord = record
+        if (!running.get()) {
+            releaseRecord(record)
+            activeRecord = null
+            return
+        }
 
         try {
             record.startRecording()

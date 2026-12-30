@@ -13,8 +13,8 @@ android {
         applicationId = "com.gubcam.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 101
-        versionName = (project.findProperty("appVersionName") as String?) ?: "0.1.1"
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 102
+        versionName = (project.findProperty("appVersionName") as String?) ?: "0.1.2"
     }
 
     buildTypes {

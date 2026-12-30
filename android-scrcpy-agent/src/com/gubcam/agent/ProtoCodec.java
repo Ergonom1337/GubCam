@@ -338,6 +338,12 @@ final class ProtoCodec {
     static byte[] encodeClipboardSet(long sequenceId, int origin, boolean autoPaste, String text) {
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
         int len = Math.min(utf8.length, MAX_CLIPBOARD_BYTES);
+        if (len < utf8.length) {
+            // Step back to a valid UTF-8 codepoint boundary so truncation never splits a character.
+            while (len > 0 && (utf8[len] & 0xC0) == 0x80) {
+                len--;
+            }
+        }
         ByteBuffer bb = ByteBuffer.allocate(16 + len).order(ByteOrder.LITTLE_ENDIAN);
         bb.putLong(sequenceId);
         bb.put((byte) origin);

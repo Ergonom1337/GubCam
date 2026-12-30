@@ -11,12 +11,14 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * In-app diagnostic logger for zero-ADB bug reporting on tester devices.
  *
  * Writes timestamped entries to both an in-memory ring buffer (for instant Copy/Share)
- * and `cacheDir/gubcam_android.log` (rotated to `gubcam_android.prev.log` on launch),
+ * and `cacheDir/gubcam_android.log` (rotated to `gubcam_android.prev.log` on launch)
+ * asynchronously so disk I/O never stalls UI, Camera2, or MediaCodec threads,
  * while forwarding every line to `android.util.Log`.
  */
 object GubCamLogger {
@@ -28,6 +30,9 @@ object GubCamLogger {
     private val lock = Any()
     private val lines = ArrayDeque<String>(MAX_MEMORY_LINES)
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val fileExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "gubcam-log-io").apply { isDaemon = true }
+    }
 
     private var logFile: File? = null
     private var headerText: String = ""
@@ -138,25 +143,32 @@ object GubCamLogger {
     }
 
     private fun append(level: String, tag: String, msg: String) {
+        val line: String
+        val file: File?
         synchronized(lock) {
             val ts = try {
                 timeFmt.format(Date())
             } catch (_: Throwable) {
                 "00:00:00.000"
             }
-            val line = "$ts $level/$tag: $msg"
+            line = "$ts $level/$tag: $msg"
             if (lines.size >= MAX_MEMORY_LINES) {
                 lines.removeFirst()
             }
             lines.addLast(line)
-            val file = logFile
-            if (file != null) {
-                try {
-                    if (file.length() < MAX_FILE_BYTES) {
-                        file.appendText(line + "\n")
+            file = logFile
+        }
+        if (file != null) {
+            try {
+                fileExecutor.execute {
+                    try {
+                        if (file.length() < MAX_FILE_BYTES) {
+                            file.appendText(line + "\n")
+                        }
+                    } catch (_: Throwable) {
                     }
-                } catch (_: Throwable) {
                 }
+            } catch (_: Throwable) {
             }
         }
     }

@@ -278,11 +278,11 @@ final class InputInjector {
             }
         }
 
-        // Cyrillic / Unicode / emoji: inject ACTION_MULTIPLE KeyEvent directly so the Android
-        // clipboard is never overwritten and no clipboard toast popup is triggered.
-        long now = SystemClock.uptimeMillis();
-        KeyEvent multi = new KeyEvent(now, text, KeyCharacterMap.VIRTUAL_KEYBOARD, 0);
-        inject(multi);
+        // Cyrillic / Unicode / emoji: Android 10-16 InputDispatcher drops ACTION_MULTIPLE
+        // KeyEvents, so deliver via clipboard paste through DeviceController.
+        if (deviceController != null && deviceController.setClipboardText(text)) {
+            injectKeyTap(KeyEvent.KEYCODE_PASTE);
+        }
     }
 
     private int indexOfPointer(long pointerId) {

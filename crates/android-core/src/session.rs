@@ -31,7 +31,8 @@ use core_proto::{
     MSG_CLOCK_SYNC_PING, MSG_CLOCK_SYNC_PONG, MSG_DEVICE_HEALTH_REPORT, MSG_FILE_CHUNK,
     MSG_FILE_FINISH, MSG_FILE_START, MSG_SERVER_AUTH_ACK, MSG_SERVER_HELLO,
     MSG_SET_OPERATING_MODE_ACK, MSG_SET_OPERATING_MODE_REQ, MSG_VIDEO_CONFIG, MSG_VIDEO_FEEDBACK,
-    MSG_VIDEO_FRAME, PROTOCOL_VERSION, VIDEO_FRAME_FLAG_IDR, VIDEO_FRAME_HEADER_LEN,
+    MSG_VIDEO_FRAME, PROTOCOL_VERSION, VIDEO_FRAME_FLAG_FRONT_CAM, VIDEO_FRAME_FLAG_IDR,
+    VIDEO_FRAME_HEADER_LEN,
 };
 use thiserror::Error;
 
@@ -90,7 +91,6 @@ impl StreamShutdown {
 
 struct ActiveWriter {
     stream: Box<dyn Write + Send>,
-    shutdown: StreamShutdown,
     tx_cipher: Option<TxCipher>,
     /// Reusable buffer for wire frames `[FrameHeader (16B) | ... ]`.
     frame_scratch: Vec<u8>,
@@ -99,27 +99,31 @@ struct ActiveWriter {
 }
 
 impl ActiveWriter {
-    fn from_tcp(stream: TcpStream, tx_cipher: Option<TxCipher>) -> io::Result<Self> {
+    fn from_tcp(stream: TcpStream, tx_cipher: Option<TxCipher>) -> io::Result<(Self, StreamShutdown)> {
         let shutdown = StreamShutdown::Tcp(stream.try_clone()?);
-        Ok(Self {
-            stream: Box::new(stream),
+        Ok((
+            Self {
+                stream: Box::new(stream),
+                tx_cipher,
+                frame_scratch: Vec::with_capacity(64 * 1024),
+                plain_scratch: Vec::with_capacity(64 * 1024),
+            },
             shutdown,
-            tx_cipher,
-            frame_scratch: Vec::with_capacity(64 * 1024),
-            plain_scratch: Vec::with_capacity(64 * 1024),
-        })
+        ))
     }
 
     #[cfg(target_os = "android")]
-    fn from_unix(stream: std::os::unix::net::UnixStream, tx_cipher: Option<TxCipher>) -> io::Result<Self> {
+    fn from_unix(stream: std::os::unix::net::UnixStream, tx_cipher: Option<TxCipher>) -> io::Result<(Self, StreamShutdown)> {
         let shutdown = StreamShutdown::Unix(stream.try_clone()?);
-        Ok(Self {
-            stream: Box::new(stream),
+        Ok((
+            Self {
+                stream: Box::new(stream),
+                tx_cipher,
+                frame_scratch: Vec::with_capacity(64 * 1024),
+                plain_scratch: Vec::with_capacity(64 * 1024),
+            },
             shutdown,
-            tx_cipher,
-            frame_scratch: Vec::with_capacity(64 * 1024),
-            plain_scratch: Vec::with_capacity(64 * 1024),
-        })
+        ))
     }
 
     fn write_frame_maybe_encrypted(&mut self, frame: &Frame) -> Result<(), ProtoError> {
@@ -273,6 +277,7 @@ fn format_camera_control_cmd(cmd: CameraControlCmd) -> Option<String> {
             "FORMAT:{width}:{height}:{fps}:{bitrate_kbps}:{}",
             codec as u8
         )),
+        CameraControlCmd::SetScreenFps { fps } => Some(format!("SCREEN_FPS:{fps}")),
     }
 }
 
@@ -280,6 +285,8 @@ struct ActiveFileRx {
     transfer_id: u32,
     kind: u8,
     expected_size: u64,
+    expected_sha256: [u8; 32],
+    hasher: core_proto::Sha256Digest,
     received_bytes: u64,
     write_failed: bool,
     filename: String,
@@ -291,7 +298,9 @@ struct ActiveFileRx {
 #[derive(Clone)]
 struct SharedRxState {
     generation: Arc<AtomicU64>,
+    conn_gen: Arc<AtomicU64>,
     writer: Arc<Mutex<Option<ActiveWriter>>>,
+    writer_shutdown: Arc<Mutex<Option<StreamShutdown>>>,
     connected: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
     remote_muted: Arc<AtomicBool>,
@@ -312,6 +321,7 @@ struct SharedRxState {
 /// control commands, and background RX for host feedback, scrcpy input, clipboard & files.
 pub struct CoreSession {
     writer: Arc<Mutex<Option<ActiveWriter>>>,
+    writer_shutdown: Arc<Mutex<Option<StreamShutdown>>>,
     connected: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
     handshake_seq: Arc<AtomicU32>,
@@ -335,9 +345,11 @@ pub struct CoreSession {
     last_clipboard_hash: Arc<AtomicU64>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     completed_files: Arc<Mutex<VecDeque<(u8, String)>>>,
-    /// Incremented on every connect / listen / disconnect so stale background
-    /// threads cannot overwrite state belonging to a newer session.
+    /// Incremented on every connect / listen / disconnect (listener & session epoch).
     generation: Arc<AtomicU64>,
+    /// Incremented on every accepted/connected peer so stale RX threads never kill
+    /// a newly accepted USB connection sharing the same listener generation.
+    conn_gen: Arc<AtomicU64>,
 }
 
 impl Default for CoreSession {
@@ -350,6 +362,7 @@ impl CoreSession {
     pub fn new() -> Self {
         Self {
             writer: Arc::new(Mutex::new(None)),
+            writer_shutdown: Arc::new(Mutex::new(None)),
             connected: Arc::new(AtomicBool::new(false)),
             keyframe_requested: Arc::new(AtomicBool::new(false)),
             handshake_seq: Arc::new(AtomicU32::new(1)),
@@ -372,6 +385,7 @@ impl CoreSession {
             download_dir: Arc::new(Mutex::new(None)),
             completed_files: Arc::new(Mutex::new(VecDeque::new())),
             generation: Arc::new(AtomicU64::new(0)),
+            conn_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -589,6 +603,7 @@ impl CoreSession {
     /// Disconnects any active session and stops any active USB accept loop.
     pub fn disconnect(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.conn_gen.fetch_add(1, Ordering::AcqRel);
         self.connected.store(false, Ordering::Release);
         self.keyframe_requested.store(false, Ordering::Release);
         self.remote_muted.store(false, Ordering::Release);
@@ -597,19 +612,35 @@ impl CoreSession {
         self.remote_disconnect_requested.store(false, Ordering::Release);
         self.last_mic_peak_dbfs_x100
             .store(SILENCE_DBFS_X100, Ordering::Release);
+        // Shut down the socket FIRST outside `self.writer` mutex so any blocked write_all()
+        // aborts immediately without deadlocking disconnect()!
+        if let Ok(mut sh) = self.writer_shutdown.lock() {
+            if let Some(s) = sh.take() {
+                s.shutdown_both();
+            }
+        }
         if let Ok(mut enc_guard) = self.audio_encoder.lock() {
             *enc_guard = None;
         }
         if let Ok(mut guard) = self.writer.lock() {
-            if let Some(active) = guard.take() {
-                active.shutdown.shutdown_both();
-            }
+            guard.take();
         }
     }
 
     /// Connects to a Wi-Fi host over TCP (`TCP_NODELAY = true`) and completes the
     /// `core-proto` v1 handshake synchronously.
     pub fn connect_wifi(&self, host: &str, port: u16, device_name: &str) -> Result<(), SessionError> {
+        self.connect_wifi_with_token(host, port, device_name, "")
+    }
+
+    /// Connects to a Wi-Fi host over TCP with an optional QR pairing token for `auth_proof`.
+    pub fn connect_wifi_with_token(
+        &self,
+        host: &str,
+        port: u16,
+        device_name: &str,
+        auth_token: &str,
+    ) -> Result<(), SessionError> {
         let host = host.trim();
         if host.is_empty() || port == 0 {
             return Err(SessionError::InvalidAddress(format!("{host}:{port}")));
@@ -648,32 +679,36 @@ impl CoreSession {
         };
 
         stream.set_nodelay(true)?;
+        configure_wifi_video_socket(&stream);
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
         let mut reader = stream.try_clone()?;
         let mut writer = stream.try_clone()?;
 
-        let (tx_cipher, rx_cipher) = match self.perform_handshake(
+        let (tx_cipher, rx_cipher) = match perform_handshake_with_seq(
             &mut reader,
             &mut writer,
+            &self.handshake_seq,
             TransportKind::WifiTcp,
             device_name,
+            auth_token,
         )? {
             Some((tx, rx)) => (Some(tx), Some(rx)),
             None => (None, None),
         };
 
         stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        // Finite write timeout prevents permanent TX deadlock / ANR on stalled Wi-Fi links.
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
 
         if self.generation.load(Ordering::Acquire) != gen {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(SessionError::NotConnected);
         }
 
-        let active = ActiveWriter::from_tcp(stream, tx_cipher)?;
-        self.install_active_stream(gen, active, Box::new(reader), rx_cipher);
+        let (active, shutdown) = ActiveWriter::from_tcp(stream, tx_cipher)?;
+        self.install_active_stream(gen, active, shutdown, Box::new(reader), rx_cipher);
         Ok(())
     }
 
@@ -694,7 +729,31 @@ impl CoreSession {
             use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener};
 
             let addr = UnixSocketAddr::from_abstract_name(DEFAULT_USB_SOCKET_NAME)?;
-            let listener = UnixListener::bind_addr(&addr)?;
+            // Retry briefly if the previous accept thread is still waking from ACCEPT_POLL_INTERVAL.
+            let listener = {
+                let mut bound = None;
+                for attempt in 0..8 {
+                    match UnixListener::bind_addr(&addr) {
+                        Ok(l) => {
+                            bound = Some(l);
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 7 => {
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                        Err(e) => return Err(SessionError::Io(e)),
+                    }
+                }
+                match bound {
+                    Some(l) => l,
+                    None => {
+                        return Err(SessionError::Io(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            "gubcam_stream socket already in use",
+                        )));
+                    }
+                }
+            };
             listener.set_nonblocking(true)?;
 
             let rx_state = self.shared_rx_state();
@@ -723,6 +782,7 @@ impl CoreSession {
                                     &handshake_seq,
                                     TransportKind::UsbAdb,
                                     &dev_name,
+                                    "",
                                 )
                                 .is_err()
                                 {
@@ -731,7 +791,7 @@ impl CoreSession {
                                 }
 
                                 let _ = stream.set_read_timeout(None);
-                                let _ = stream.set_write_timeout(None);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                                 video_seq.store(1, Ordering::Release);
                                 audio_seq.store(1, Ordering::Release);
                                 rx_state.control_seq.store(1, Ordering::Release);
@@ -744,14 +804,15 @@ impl CoreSession {
                                     break;
                                 }
 
-                                let active = match ActiveWriter::from_unix(stream, None) {
+                                let (active, shutdown) = match ActiveWriter::from_unix(stream, None) {
                                     Ok(a) => a,
                                     Err(_) => continue,
                                 };
 
-                                install_stream_shared(&rx_state, gen, active, Box::new(reader), None);
+                                let my_conn_gen = install_stream_shared(&rx_state, gen, active, shutdown, Box::new(reader), None);
                                 // Wait until this connection drops before accepting the next one.
                                 while rx_state.generation.load(Ordering::Acquire) == gen
+                                    && rx_state.conn_gen.load(Ordering::Acquire) == my_conn_gen
                                     && rx_state.connected.load(Ordering::Acquire)
                                 {
                                     thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -801,6 +862,7 @@ impl CoreSession {
                                     &handshake_seq,
                                     TransportKind::UsbAdb,
                                     &dev_name,
+                                    "",
                                 )
                                 .is_err()
                                 {
@@ -809,7 +871,7 @@ impl CoreSession {
                                 }
 
                                 let _ = stream.set_read_timeout(None);
-                                let _ = stream.set_write_timeout(None);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                                 video_seq.store(1, Ordering::Release);
                                 audio_seq.store(1, Ordering::Release);
                                 rx_state.control_seq.store(1, Ordering::Release);
@@ -822,13 +884,14 @@ impl CoreSession {
                                     break;
                                 }
 
-                                let active = match ActiveWriter::from_tcp(stream, None) {
+                                let (active, shutdown) = match ActiveWriter::from_tcp(stream, None) {
                                     Ok(a) => a,
                                     Err(_) => continue,
                                 };
 
-                                install_stream_shared(&rx_state, gen, active, Box::new(reader), None);
+                                let my_conn_gen = install_stream_shared(&rx_state, gen, active, shutdown, Box::new(reader), None);
                                 while rx_state.generation.load(Ordering::Acquire) == gen
+                                    && rx_state.conn_gen.load(Ordering::Acquire) == my_conn_gen
                                     && rx_state.connected.load(Ordering::Acquire)
                                 {
                                     thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -921,6 +984,28 @@ impl CoreSession {
         is_idr: bool,
         raw_au: &[u8],
     ) -> Result<(), SessionError> {
+        self.send_video_frame_with_front(
+            pts_us,
+            capture_mono_us,
+            encode_us,
+            rot_deg,
+            is_idr,
+            false,
+            raw_au,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_video_frame_with_front(
+        &self,
+        pts_us: u64,
+        capture_mono_us: u64,
+        encode_us: u32,
+        rot_deg: u16,
+        is_idr: bool,
+        is_front: bool,
+        raw_au: &[u8],
+    ) -> Result<(), SessionError> {
         if !self.is_connected() {
             return Err(SessionError::NotConnected);
         }
@@ -937,7 +1022,10 @@ impl CoreSession {
         } else {
             FrameFlags::NONE
         };
-        let video_flags = if is_idr { VIDEO_FRAME_FLAG_IDR } else { 0u16 };
+        let mut video_flags = if is_idr { VIDEO_FRAME_FLAG_IDR } else { 0u16 };
+        if is_front {
+            video_flags |= VIDEO_FRAME_FLAG_FRONT_CAM;
+        }
         let header = FrameHeader::new(
             ChannelId::Video,
             hdr_flags,
@@ -1322,7 +1410,9 @@ impl CoreSession {
     fn shared_rx_state(&self) -> SharedRxState {
         SharedRxState {
             generation: Arc::clone(&self.generation),
+            conn_gen: Arc::clone(&self.conn_gen),
             writer: Arc::clone(&self.writer),
+            writer_shutdown: Arc::clone(&self.writer_shutdown),
             connected: Arc::clone(&self.connected),
             keyframe_requested: Arc::clone(&self.keyframe_requested),
             remote_muted: Arc::clone(&self.remote_muted),
@@ -1342,6 +1432,7 @@ impl CoreSession {
 
     fn reset_for_new_session(&self) -> u64 {
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.conn_gen.fetch_add(1, Ordering::AcqRel);
         self.connected.store(false, Ordering::Release);
         self.keyframe_requested.store(false, Ordering::Release);
         self.remote_muted.store(false, Ordering::Release);
@@ -1370,21 +1461,29 @@ impl CoreSession {
         if let Ok(mut enc_guard) = self.audio_encoder.lock() {
             *enc_guard = None;
         }
-        if let Ok(mut guard) = self.writer.lock() {
-            if let Some(active) = guard.take() {
-                active.shutdown.shutdown_both();
+        // Shut down socket outside `self.writer` mutex first to unblock stalled write_all().
+        if let Ok(mut sh) = self.writer_shutdown.lock() {
+            if let Some(s) = sh.take() {
+                s.shutdown_both();
             }
+        }
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.take();
         }
         gen
     }
 
     fn mark_disconnected_locked(&self, guard: &mut Option<ActiveWriter>) {
         self.connected.store(false, Ordering::Release);
-        if let Some(active) = guard.take() {
-            active.shutdown.shutdown_both();
+        guard.take();
+        if let Ok(mut sh) = self.writer_shutdown.lock() {
+            if let Some(s) = sh.take() {
+                s.shutdown_both();
+            }
         }
     }
 
+    #[allow(dead_code)]
     fn perform_handshake<R: Read, W: Write>(
         &self,
         reader: &mut R,
@@ -1398,6 +1497,7 @@ impl CoreSession {
             &self.handshake_seq,
             transport_kind,
             device_name,
+            "",
         )
     }
 
@@ -1405,11 +1505,12 @@ impl CoreSession {
         &self,
         gen: u64,
         active: ActiveWriter,
+        shutdown: StreamShutdown,
         reader: Box<dyn Read + Send>,
         rx_cipher: Option<RxCipher>,
     ) {
         let rx_state = self.shared_rx_state();
-        install_stream_shared(&rx_state, gen, active, reader, rx_cipher);
+        let _ = install_stream_shared(&rx_state, gen, active, shutdown, reader, rx_cipher);
     }
 }
 
@@ -1417,21 +1518,36 @@ fn install_stream_shared(
     rx_state: &SharedRxState,
     gen: u64,
     active: ActiveWriter,
+    shutdown: StreamShutdown,
     mut reader: Box<dyn Read + Send>,
     mut rx_cipher: Option<RxCipher>,
-) {
+) -> u64 {
+    let my_conn_gen = rx_state.conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+        if rx_state.generation.load(Ordering::Acquire) != gen {
+            shutdown.shutdown_both();
+            return my_conn_gen;
+        }
+        if let Some(prev_sh) = sh.replace(shutdown) {
+            prev_sh.shutdown_both();
+        }
+    } else {
+        shutdown.shutdown_both();
+        return my_conn_gen;
+    }
     if let Ok(mut guard) = rx_state.writer.lock() {
         if rx_state.generation.load(Ordering::Acquire) != gen {
-            active.shutdown.shutdown_both();
-            return;
+            if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+                if let Some(s) = sh.take() {
+                    s.shutdown_both();
+                }
+            }
+            return my_conn_gen;
         }
-        if let Some(prev) = guard.replace(active) {
-            prev.shutdown.shutdown_both();
-        }
+        guard.replace(active);
         rx_state.connected.store(true, Ordering::Release);
     } else {
-        active.shutdown.shutdown_both();
-        return;
+        return my_conn_gen;
     }
 
     let bg = rx_state.clone();
@@ -1441,7 +1557,9 @@ fn install_stream_shared(
         .spawn(move || {
             let mut active_file: Option<ActiveFileRx> = None;
             loop {
-                if bg.generation.load(Ordering::Acquire) != gen {
+                if bg.generation.load(Ordering::Acquire) != gen
+                    || bg.conn_gen.load(Ordering::Acquire) != my_conn_gen
+                {
                     break;
                 }
                 let raw_res = read_frame(&mut reader).and_then(|f| {
@@ -1551,6 +1669,8 @@ fn install_stream_shared(
                                             transfer_id: start.transfer_id,
                                             kind: start.kind as u8,
                                             expected_size: start.total_size,
+                                            expected_sha256: start.sha256,
+                                            hasher: core_proto::Sha256Digest::new(),
                                             received_bytes: 0,
                                             write_failed: false,
                                             filename: safe_name.to_string(),
@@ -1577,6 +1697,7 @@ fn install_stream_shared(
                                             if file.write_all(&chunk.data).is_err() {
                                                 rx.write_failed = true;
                                             } else {
+                                                rx.hasher.update(&chunk.data);
                                                 rx.received_bytes = rx
                                                     .received_bytes
                                                     .saturating_add(chunk.data.len() as u64);
@@ -1596,11 +1717,14 @@ fn install_stream_shared(
                                         .as_ref()
                                         .is_some_and(|f| f.sync_all().is_ok());
                                     drop(file_opt);
+                                    let sha_ok = rx.expected_sha256 == [0u8; 32]
+                                        || rx.hasher.finalize() == rx.expected_sha256;
                                     let complete_ok = rx.transfer_id == fin.transfer_id
                                         && fin.ok
                                         && !rx.write_failed
                                         && rx.received_bytes == rx.expected_size
-                                        && sync_ok;
+                                        && sync_ok
+                                        && sha_ok;
                                     if complete_ok
                                         && std::fs::rename(&rx.tmp_path, &rx.final_path).is_ok()
                                     {
@@ -1742,16 +1866,64 @@ fn install_stream_shared(
                 let _ = std::fs::remove_file(&stale.tmp_path);
             }
 
-            if bg.generation.load(Ordering::Acquire) == gen {
+            if bg.generation.load(Ordering::Acquire) == gen
+                && bg.conn_gen.load(Ordering::Acquire) == my_conn_gen
+            {
                 bg.connected.store(false, Ordering::Release);
-                if let Ok(mut guard) = bg.writer.lock() {
-                    if let Some(active) = guard.take() {
-                        active.shutdown.shutdown_both();
+                if let Ok(mut sh) = bg.writer_shutdown.lock() {
+                    if let Some(s) = sh.take() {
+                        s.shutdown_both();
                     }
+                }
+                if let Ok(mut guard) = bg.writer.lock() {
+                    guard.take();
                 }
             }
         });
+    my_conn_gen
 }
+
+#[cfg(target_os = "android")]
+fn configure_wifi_video_socket(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            name: i32,
+            value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_TOS: i32 = 1;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_TCLASS: i32 = 67;
+    // DSCP CS4 (0x80) maps to 802.11e WMM AC_VI (Video) priority, cutting Wi-Fi
+    // arrival jitter without locking SO_SNDBUF (setting SO_SNDBUF disables Linux
+    // kernel TCP send-buffer autotuning and causes 150-260 ms write_all stalls!).
+    let tos: i32 = 0x80;
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            IPPROTO_IP,
+            IP_TOS,
+            (&tos as *const i32).cast(),
+            core::mem::size_of::<i32>() as u32,
+        );
+        let _ = setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_TCLASS,
+            (&tos as *const i32).cast(),
+            core::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn configure_wifi_video_socket(_stream: &TcpStream) {}
 
 fn perform_handshake_with_seq<R: Read, W: Write>(
     reader: &mut R,
@@ -1759,6 +1931,7 @@ fn perform_handshake_with_seq<R: Read, W: Write>(
     seq_counter: &AtomicU32,
     transport_kind: TransportKind,
     device_name: &str,
+    auth_token: &str,
 ) -> Result<Option<(TxCipher, RxCipher)>, SessionError> {
     let use_aead = transport_kind == TransportKind::WifiTcp;
     let (nonce_c, eph_kp) = if use_aead {
@@ -1812,8 +1985,13 @@ fn perform_handshake_with_seq<R: Read, W: Write>(
         None
     };
 
+    let auth_proof = if !auth_token.is_empty() {
+        core_proto::compute_auth_proof(auth_token.as_bytes(), &nonce_c, &server_hello.nonce_s).to_vec()
+    } else {
+        Vec::new()
+    };
     let auth = ClientAuth {
-        auth_proof: Vec::new(),
+        auth_proof,
         initial_mode: OperatingMode::CameraAudio as u8,
         capabilities_summary: "h264;camera2".to_string(),
     };

@@ -95,6 +95,7 @@ object CameraCapabilitiesHelper {
             probeIds.add(extra)
         }
 
+        val publicCameraIds = manager.cameraIdList.toSet()
         for (id in probeIds) {
             try {
                 val chars = manager.getCameraCharacteristics(id)
@@ -105,7 +106,11 @@ object CameraCapabilitiesHelper {
                     } catch (_: Throwable) {
                         emptySet()
                     }
+                    // Only register physical IDs that are actually openable via openCamera(id);
+                    // non-standalone physical sub-cameras throw IllegalArgumentException and would
+                    // suppress the working logical @zoom=0.60 ultra-wide fallback.
                     for (physId in physIds) {
+                        if (physId !in publicCameraIds) continue
                         try {
                             val physChars = manager.getCameraCharacteristics(physId)
                             registerCandidate(physId, physChars)
@@ -182,6 +187,121 @@ object CameraCapabilitiesHelper {
         )
     }
 
+    private fun queryVendorIntArray(chars: CameraCharacteristics, keyName: String): IntArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val key = CameraCharacteristics.Key(keyName, IntArray::class.java)
+            chars.get(key)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun vendorTablesSupport60Fps(chars: CameraCharacteristics): Boolean {
+        // Android 11+ hides vendor keys from chars.keys for third-party apps, so query known
+        // Qualcomm/OEM video FPS tables directly via CameraCharacteristics.Key(name, IntArray).
+        val videoCfg = queryVendorIntArray(
+            chars,
+            "org.quic.camera2.VideoConfigurations.info.VideoConfigurationsTable",
+        )
+        if (videoCfg != null && videoCfg.size >= 4) {
+            // 8-int rows: [w, h, maxFps, minFps/targetFps, ...]
+            var i = 0
+            while (i + 3 < videoCfg.size) {
+                val w = videoCfg[i]
+                val h = videoCfg[i + 1]
+                val f1 = videoCfg[i + 2]
+                val f2 = videoCfg[i + 3]
+                if (w >= 1280 && h >= 720 && f1 in 58..120 && f2 in 58..120) {
+                    return true
+                }
+                i += 8
+            }
+        }
+        val hfrTbl = queryVendorIntArray(
+            chars,
+            "org.quic.camera2.customhfrfps.info.CustomHFRFpsTable",
+        )
+        if (hfrTbl != null && hfrTbl.size >= 3) {
+            // 3-int triples: [w, h, fps]
+            var i = 0
+            while (i + 2 < hfrTbl.size) {
+                val w = hfrTbl[i]
+                val h = hfrTbl[i + 1]
+                val f = hfrTbl[i + 2]
+                if (w >= 1280 && h >= 720 && f in 58..120) {
+                    return true
+                }
+                i += 3
+            }
+        }
+        val streamFpsTbl = queryVendorIntArray(
+            chars,
+            "org.quic.camera2.streamBasedFPS.info.StreamBasedFPSTable",
+        )
+        if (streamFpsTbl != null && streamFpsTbl.size >= 4) {
+            // 4-int rows: [w, h, minFps, maxFps]
+            var i = 0
+            while (i + 3 < streamFpsTbl.size) {
+                val w = streamFpsTbl[i]
+                val h = streamFpsTbl[i + 1]
+                val minF = streamFpsTbl[i + 2]
+                val maxF = streamFpsTbl[i + 3]
+                if (w >= 1280 && h >= 720 && minF in 58..120 && maxF in 58..120) {
+                    return true
+                }
+                i += 4
+            }
+        }
+        val mtkHfps = queryVendorIntArray(
+            chars,
+            "com.mediatek.streamingfeature.availableHfpsMaxResolutions",
+        )
+        if (mtkHfps != null && mtkHfps.size >= 3) {
+            // MTK HFPS table: [w, h, fps] triples (or 4-int rows starting with w, h, fps).
+            var i = 0
+            while (i + 2 < mtkHfps.size) {
+                val w = mtkHfps[i]
+                val h = mtkHfps[i + 1]
+                val f = mtkHfps[i + 2]
+                if (w >= 1280 && h >= 720 && f in 58..120) {
+                    return true
+                }
+                i += 3
+            }
+        }
+        val videoFps = queryVendorIntArray(
+            chars,
+            "org.quic.camera2.streamBasedFPS.info.VideoFPS",
+        )
+        if (videoFps != null && videoFps.any { it in 58..120 }) {
+            return true
+        }
+        // Fallback scan over chars.keys for older Android or other SoC vendors.
+        return try {
+            chars.keys.any { k ->
+                val isFpsTable = k.name.contains("CustomHFRFpsTable", ignoreCase = true) ||
+                    k.name.contains("VideoConfigurationsTable", ignoreCase = true)
+                if (!isFpsTable) {
+                    false
+                } else {
+                    @Suppress("UNCHECKED_CAST")
+                    val raw = try {
+                        chars.get(k as CameraCharacteristics.Key<Any>)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    when (raw) {
+                        is IntArray -> raw.any { it in 58..120 }
+                        else -> true
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun buildLensSpec(
         id: String,
         label: String,
@@ -237,25 +357,57 @@ object CameraCapabilitiesHelper {
         } catch (_: Throwable) {
             null
         }
-        val hasQuic60VendorTable = try {
-            chars.keys.any { k ->
-                k.name.contains("CustomHFRFpsTable", ignoreCase = true) ||
-                    k.name.contains("VideoConfigurationsTable", ignoreCase = true)
+        val minFrameSupports60 = try {
+            map != null && resolutions.any { (w, h) ->
+                val d1 = try {
+                    map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, Size(w, h))
+                } catch (_: Throwable) {
+                    0L
+                }
+                val d2 = if (d1 > 0L) {
+                    d1
+                } else {
+                    try {
+                        map.getOutputMinFrameDuration(SurfaceTexture::class.java, Size(w, h))
+                    } catch (_: Throwable) {
+                        0L
+                    }
+                }
+                d2 in 1L..17_500_000L
             }
         } catch (_: Throwable) {
             false
+        }
+        val hasQuic60VendorTable = vendorTablesSupport60Fps(chars)
+        val encoderSupports60 = avcCaps == null || try {
+            avcCaps.areSizeAndRateSupported(1280, 720, 60.0)
+        } catch (_: Throwable) {
+            true
         }
         val fpsOptions = CANDIDATE_FPS.filter { target ->
             if (fpsRanges == null) {
                 target <= 30
             } else if (target >= 50) {
-                fpsRanges.any { it.upper >= target && it.lower >= 30 } ||
-                    (hsFpsRanges?.any { it.upper >= target } == true) ||
-                    hasQuic60VendorTable
+                encoderSupports60 && (
+                    fpsRanges.any { it.upper >= target } ||
+                        (hsFpsRanges?.any { it.upper >= target } == true) ||
+                        minFrameSupports60 ||
+                        hasQuic60VendorTable
+                    )
             } else {
                 fpsRanges.any { it.upper >= target }
             }
         }.ifEmpty { listOf(30) }
+        val aeSummary = fpsRanges?.joinToString(",") { "${it.lower}-${it.upper}" } ?: "null"
+        val mtkHfpsSummary = queryVendorIntArray(
+            chars,
+            "com.mediatek.streamingfeature.availableHfpsMaxResolutions",
+        )?.take(12)?.joinToString(",") ?: "none"
+        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
+        GubCamLogger.i(
+            "CameraCaps",
+            "Lens id=$id ($label/$lensType) soc=$socName fps=$fpsOptions ae=[$aeSummary] vendor60=$hasQuic60VendorTable mtkHfps=[$mtkHfpsSummary] hs=${hsFpsRanges?.isNotEmpty() == true} minDur60=$minFrameSupports60 res=${resolutions.joinToString(",") { "${it.first}x${it.second}" }}",
+        )
 
         return CameraLensSpec(
             cameraId = id,
@@ -277,12 +429,36 @@ object CameraCapabilitiesHelper {
      * buffer when encoding 1080p/1440p/4K video.
      */
     fun choosePreviewBufferSize(lens: CameraLensSpec?, videoW: Int, videoH: Int): Pair<Int, Int> {
+        return choosePreviewBufferSizeFromList(lens?.previewSizes.orEmpty(), videoW, videoH)
+    }
+
+    fun choosePreviewBufferSizeForCharacteristics(
+        chars: CameraCharacteristics?,
+        videoW: Int,
+        videoH: Int,
+    ): Pair<Int, Int> {
+        val sizes = try {
+            chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(SurfaceTexture::class.java)
+                ?.map { it.width to it.height }
+                ?.distinct()
+                .orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        return choosePreviewBufferSizeFromList(sizes, videoW, videoH)
+    }
+
+    fun choosePreviewBufferSizeFromList(
+        previewSizes: List<Pair<Int, Int>>,
+        videoW: Int,
+        videoH: Int,
+    ): Pair<Int, Int> {
         val safeW = videoW.coerceAtLeast(320)
         val safeH = videoH.coerceAtLeast(240)
         val targetAspect = safeW.toFloat() / safeH.toFloat()
-        val candidates = lens?.previewSizes
-            ?.filter { (w, h) -> w >= h && w >= 320 && h >= 240 }
-            .orEmpty()
+        val candidates = previewSizes
+            .filter { (w, h) -> w >= h && w >= 320 && h >= 240 }
         if (candidates.isEmpty()) {
             return if (safeW > 1280 || safeH > 720) {
                 val scale = minOf(1280f / safeW, 720f / safeH)

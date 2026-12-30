@@ -46,6 +46,7 @@ pub const SHM_MAGIC: u32 = 0x4743_564D; // "GCVM"
 pub const SHM_VERSION: u32 = 1;
 pub const MAX_FRAME_WIDTH: u32 = 3840;
 pub const MAX_FRAME_HEIGHT: u32 = 2160;
+pub const MAX_FRAME_DIM: u32 = 3840;
 pub const SLOT_BYTE_CAPACITY: usize = 12_441_600; // 3840 * 2160 * 3 / 2
 pub const HEADER_REGION_BYTES: usize = 4096;
 pub const SLOT_COUNT: usize = 3;
@@ -548,10 +549,10 @@ impl VCamRingProducer {
         if width == 0 || height == 0 {
             return Err("frame dimensions must be non-zero".to_string());
         }
-        if width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
+        if width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
             return Err(format!(
-                "frame {}x{} exceeds max {}x{}",
-                width, height, MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT
+                "frame {}x{} exceeds max dim {}",
+                width, height, MAX_FRAME_DIM
             ));
         }
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -1075,8 +1076,8 @@ impl VCamRingConsumer {
 
             let valid = src_w > 0
                 && src_h > 0
-                && src_w <= MAX_FRAME_WIDTH
-                && src_h <= MAX_FRAME_HEIGHT
+                && src_w <= MAX_FRAME_DIM
+                && src_h <= MAX_FRAME_DIM
                 && src_w.is_multiple_of(2)
                 && src_h.is_multiple_of(2)
                 && stride_y >= src_w as usize

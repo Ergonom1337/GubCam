@@ -203,6 +203,7 @@ struct LazyRingConsumer {
     inner: Mutex<Option<Arc<VCamRingConsumer>>>,
     last_attempt: Mutex<Option<Instant>>,
     active: AtomicBool,
+    consumer_counted: AtomicBool,
     requested_fps_x100: std::sync::atomic::AtomicU32,
 }
 
@@ -223,6 +224,7 @@ impl LazyRingConsumer {
             inner: Mutex::new(initial),
             last_attempt: Mutex::new(Some(Instant::now())),
             active: AtomicBool::new(false),
+            consumer_counted: AtomicBool::new(false),
             requested_fps_x100: std::sync::atomic::AtomicU32::new(3000),
         }
     }
@@ -253,11 +255,16 @@ impl LazyRingConsumer {
                 let c = Arc::new(c);
                 let fps = self.requested_fps_x100.load(Ordering::Acquire);
                 c.set_requested_fps_x100(fps);
-                if self.active.load(Ordering::Acquire) {
-                    c.add_consumer();
-                }
                 vcam_debug_log(&format!("SHM retry open ok: {}", self.ring_path.display()));
                 if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(ref existing) = *guard {
+                        return Some(Arc::clone(existing));
+                    }
+                    if self.active.load(Ordering::Acquire)
+                        && !self.consumer_counted.swap(true, Ordering::AcqRel)
+                    {
+                        c.add_consumer();
+                    }
                     *guard = Some(Arc::clone(&c));
                 }
                 Some(c)
@@ -269,13 +276,15 @@ impl LazyRingConsumer {
     fn add_consumer(&self) {
         self.active.store(true, Ordering::Release);
         if let Some(c) = self.get_or_retry() {
-            c.add_consumer();
+            if !self.consumer_counted.swap(true, Ordering::AcqRel) {
+                c.add_consumer();
+            }
         }
     }
 
     fn remove_consumer(&self) {
-        let was_active = self.active.swap(false, Ordering::AcqRel);
-        if was_active {
+        self.active.store(false, Ordering::Release);
+        if self.consumer_counted.swap(false, Ordering::AcqRel) {
             if let Ok(guard) = self.inner.lock() {
                 if let Some(ref c) = *guard {
                     c.remove_consumer();
@@ -386,13 +395,13 @@ fn extract_format_from_pd(pd: Option<&IMFPresentationDescriptor>) -> VideoFormat
             Ok(c) => c,
             Err(_) => return DEFAULT_FORMAT,
         };
+        let mut fallback_fmt: Option<VideoFormat> = None;
         for i in 0..count {
             let mut selected = BOOL(0);
             let mut sd: Option<IMFStreamDescriptor> = None;
             if pd
                 .GetStreamDescriptorByIndex(i, &mut selected, &mut sd)
                 .is_err()
-                || !selected.as_bool()
             {
                 continue;
             }
@@ -421,16 +430,22 @@ fn extract_format_from_pd(pd: Option<&IMFPresentationDescriptor>) -> VideoFormat
                 && fps_num > 0
                 && fps_den > 0
             {
-                return VideoFormat {
+                let fmt = VideoFormat {
                     width: w,
                     height: h,
                     fps_num,
                     fps_den,
                 };
+                if selected.as_bool() {
+                    return fmt;
+                }
+                if fallback_fmt.is_none() {
+                    fallback_fmt = Some(fmt);
+                }
             }
         }
+        fallback_fmt.unwrap_or(DEFAULT_FORMAT)
     }
-    DEFAULT_FORMAT
 }
 
 // ============================================================================
@@ -1037,7 +1052,11 @@ impl StreamController {
             if st.shutdown {
                 return Err(Error::from_hresult(MF_E_SHUTDOWN));
             }
-            let has_worker = self.worker.lock().map(|w| w.is_some()).unwrap_or(false);
+            let has_worker = self
+                .worker
+                .lock()
+                .map(|w| w.as_ref().is_some_and(|h| !h.is_finished()))
+                .unwrap_or(false);
             match st.stream_state {
                 MF_STREAM_STATE_RUNNING if has_worker => None,
                 MF_STREAM_STATE_PAUSED if has_worker => {
@@ -1425,7 +1444,13 @@ impl IMFMediaSource_Impl for VCamMediaSource_Impl {
             fmt.width, fmt.height, fmt.fps_num, fmt.fps_den
         ));
 
-        self.stream_ctrl.prepare_stopped(fmt)?;
+        // Transition stream state BEFORE emitting MENewStream/MEUpdatedStream/MESourceStarted
+        // so asynchronous FrameServer callbacks calling RequestSample() never see WRONGSTATE.
+        if selected {
+            self.stream_ctrl.start(fmt)?;
+        } else {
+            self.stream_ctrl.prepare_stopped(fmt)?;
+        }
 
         let source_iface: IMFMediaSource = self.to_interface::<IMFMediaSourceEx>().into();
         let stream_com: IMFMediaStream2 =
@@ -1458,10 +1483,6 @@ impl IMFMediaSource_Impl for VCamMediaSource_Impl {
                 S_OK,
                 start_var,
             )?;
-        }
-
-        if selected {
-            self.stream_ctrl.start(fmt)?;
         }
         Ok(())
     }
@@ -1813,18 +1834,32 @@ fn pacer_loop(
         }
 
         // Re-check lifecycle before emitting sample.
-        let still_running = shared_state
-            .0
-            .lock()
-            .map(|st| {
-                !st.shutdown
-                    && st.generation == generation
-                    && st.stream_state == MF_STREAM_STATE_RUNNING
-            })
-            .unwrap_or(false);
-        if !still_running {
-            return;
+        // If paused mid-wait, put the token back and stay alive for resume.
+        let mut token_opt = Some(token);
+        let paused_retry = match shared_state.0.lock() {
+            Ok(mut st) => {
+                if st.shutdown || st.generation != generation {
+                    return;
+                }
+                if st.stream_state == MF_STREAM_STATE_PAUSED {
+                    if let Some(tok) = token_opt.take() {
+                        st.pending_tokens.push_front(tok);
+                    }
+                    true
+                } else if st.stream_state == MF_STREAM_STATE_RUNNING {
+                    false
+                } else {
+                    return;
+                }
+            }
+            Err(_) => return,
+        };
+        if paused_retry {
+            continue;
         }
+        let Some(token) = token_opt else {
+            continue;
+        };
 
         let now_100ns = unsafe { MFGetSystemTime() };
         let sample_time_100ns = if now_100ns <= last_sample_time_100ns {

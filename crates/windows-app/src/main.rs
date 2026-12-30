@@ -166,8 +166,35 @@ fn main() {
         }
     }
 
+    let saved_settings = settings::AppSettings::load(&data_dir);
     let listen_port = if let Some(p) = port_arg {
         p
+    } else if let Some(saved_p) = saved_settings.listen_port {
+        if std::net::TcpListener::bind(("0.0.0.0", saved_p)).is_ok() {
+            saved_p
+        } else {
+            tracing::warn!(
+                saved_port = saved_p,
+                "Saved TCP port unavailable; falling back to default port probe"
+            );
+            let mut chosen = DEFAULT_LISTEN_PORT;
+            if std::net::TcpListener::bind(("0.0.0.0", DEFAULT_LISTEN_PORT)).is_err() {
+                for candidate in [48740u16, 48741, 41740, 0] {
+                    if let Ok(probe) = std::net::TcpListener::bind(("0.0.0.0", candidate)) {
+                        if let Ok(addr) = probe.local_addr() {
+                            chosen = addr.port();
+                            tracing::warn!(
+                                default_port = DEFAULT_LISTEN_PORT,
+                                fallback_port = chosen,
+                                "Default TCP port unavailable (e.g. Hyper-V excluded range); using fallback port"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            chosen
+        }
     } else {
         let mut chosen = DEFAULT_LISTEN_PORT;
         if std::net::TcpListener::bind(("0.0.0.0", DEFAULT_LISTEN_PORT)).is_err() {

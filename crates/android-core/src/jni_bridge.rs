@@ -30,6 +30,31 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_protocolVersion<'caller>
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_gubcam_app_NativeBridge_connectWifiWithToken<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    host: JString<'caller>,
+    port: jint,
+    device_name: JString<'caller>,
+    auth_token: JString<'caller>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            let Ok(port_u16) = u16::try_from(port) else {
+                return Ok(JNI_FALSE);
+            };
+            let host_str = host.try_to_string(env)?;
+            let name_str = device_name.try_to_string(env)?;
+            let token_str = auth_token.try_to_string(env)?;
+            let ok = global_session()
+                .connect_wifi_with_token(&host_str, port_u16, &name_str, &token_str)
+                .is_ok();
+            Ok(if ok { JNI_TRUE } else { JNI_FALSE })
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_gubcam_app_NativeBridge_connectWifi<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -150,9 +175,10 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendVideoFrameDirect<'ca
             let pts = pts_us.max(0) as u64;
             let cap_mono = capture_mono_us.max(0) as u64;
             let enc_us = encode_us.max(0) as u32;
-            let rot = rot_deg.rem_euclid(360) as u16;
+            let is_front = (rot_deg & 0x8000) != 0;
+            let rot = (rot_deg & 0x01FF).rem_euclid(360) as u16;
             let ok = global_session()
-                .send_video_frame(pts, cap_mono, enc_us, rot, is_idr, raw_au)
+                .send_video_frame_with_front(pts, cap_mono, enc_us, rot, is_idr, is_front, raw_au)
                 .is_ok();
             Ok(if ok { JNI_TRUE } else { JNI_FALSE })
         })

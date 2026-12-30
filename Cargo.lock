@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "android-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "core-audio",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "core-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nnnoiseless",
  "opus-pure",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "core-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -4649,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "windows-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "core-audio",
@@ -4944,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "windows-vcam"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows 0.101.0",
  "windows-core 0.101.0",

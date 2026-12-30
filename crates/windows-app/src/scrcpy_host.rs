@@ -388,44 +388,55 @@ impl Drop for AdbScrcpyGuard {
         if SCRCPY_SESSION_GEN.load(Ordering::Acquire) != self.gen {
             return;
         }
-        let _ = Command::new(&self.adb_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-s", &self.serial, "shell", "pkill -f '[c]om.gubcam.agent.Main'"])
-            .output();
-        let _ = Command::new(&self.adb_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-s",
-                &self.serial,
-                "shell",
-                "am",
-                "broadcast",
-                "-a",
-                "com.gubcam.app.USB_SCRCPY_STATE",
-                "-p",
-                "com.gubcam.app",
-                "--ez",
-                "active",
-                "false",
-            ])
-            .output();
-        let _ = Command::new(&self.adb_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-s",
-                &self.serial,
-                "forward",
-                "--remove",
-                &format!("tcp:{}", self.local_port),
-            ])
-            .output();
+        // Offload blocking adb subprocesses so Drop never stalls a Tokio worker thread.
+        let adb_path = self.adb_path.clone();
+        let serial = self.serial.clone();
+        let local_port = self.local_port;
+        let gen = self.gen;
+        let _ = std::thread::Builder::new()
+            .name("gubcam-scrcpy-cleanup".to_string())
+            .spawn(move || {
+                if SCRCPY_SESSION_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                let _ = Command::new(&adb_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-s", &serial, "shell", "pkill -f '[c]om.gubcam.agent.Main'"])
+                    .output();
+                let _ = Command::new(&adb_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-s",
+                        &serial,
+                        "shell",
+                        "am",
+                        "broadcast",
+                        "-a",
+                        "com.gubcam.app.USB_SCRCPY_STATE",
+                        "-p",
+                        "com.gubcam.app",
+                        "--ez",
+                        "active",
+                        "false",
+                    ])
+                    .output();
+                let _ = Command::new(&adb_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-s",
+                        &serial,
+                        "forward",
+                        "--remove",
+                        &format!("tcp:{local_port}"),
+                    ])
+                    .output();
+            });
     }
 }
 
 /// Pushes `gubcam-agent.jar` to `/data/local/tmp/`, launches it via `app_process`,
 /// forwards TCP, and connects.
 pub async fn connect_scrcpy_adb(
-    wireless_addr: Option<String>,
     max_size: u16,
     fps: u16,
     audio: bool,
@@ -436,28 +447,9 @@ pub async fn connect_scrcpy_adb(
     let jar_path = resolve_agent_jar_path().ok_or_else(|| {
         "gubcam-agent.jar not found. Build it first with scripts/build_scrcpy_agent.ps1".to_string()
     })?;
-    let local_port = DEFAULT_SCRCPY_FORWARD_PORT;
     let adb_clone = adb_path.clone();
 
-    let (serial, child, agent_ready) = tokio::task::spawn_blocking(move || -> Result<(String, Child, Arc<AtomicBool>), String> {
-        if let Some(addr) = wireless_addr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let conn = Command::new(&adb_clone)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["connect", addr])
-                .output()
-                .map_err(|e| format!("adb connect {addr} failed: {e}"))?;
-            if !conn.status.success() {
-                return Err(format!(
-                    "adb connect {addr} error: {}",
-                    String::from_utf8_lossy(&conn.stderr).trim()
-                ));
-            }
-        }
-
+    let (serial, local_port, child, agent_ready) = tokio::task::spawn_blocking(move || -> Result<(String, u16, Child, Arc<AtomicBool>), String> {
         let dev_out = Command::new(&adb_clone)
             .creation_flags(CREATE_NO_WINDOW)
             .arg("devices")
@@ -497,13 +489,14 @@ pub async fn connect_scrcpy_adb(
             ));
         }
 
+        // Use dynamic tcp:0 forwarding to avoid Hyper-V excluded port ranges.
         let fwd = Command::new(&adb_clone)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-s",
                 &serial,
                 "forward",
-                &format!("tcp:{local_port}"),
+                "tcp:0",
                 "localabstract:gubcam_scrcpy",
             ])
             .output()
@@ -514,6 +507,10 @@ pub async fn connect_scrcpy_adb(
                 String::from_utf8_lossy(&fwd.stderr).trim()
             ));
         }
+        let local_port: u16 = String::from_utf8_lossy(&fwd.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(DEFAULT_SCRCPY_FORWARD_PORT);
 
         let _ = Command::new(&adb_clone)
             .creation_flags(CREATE_NO_WINDOW)
@@ -525,13 +522,23 @@ pub async fn connect_scrcpy_adb(
             "CLASSPATH=/data/local/tmp/gubcam-agent.jar app_process / com.gubcam.agent.Main --max-size={max_size} --fps={fps} --audio={}{codec_flag} --socket=gubcam_scrcpy",
             u8::from(audio)
         );
-        let mut child = Command::new(&adb_clone)
+        let mut child = match Command::new(&adb_clone)
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-s", &serial, "shell", &cmd_str])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to spawn app_process agent: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                // Clean up forward rule if spawning app_process fails.
+                let _ = Command::new(&adb_clone)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-s", &serial, "forward", "--remove", &format!("tcp:{local_port}")])
+                    .output();
+                return Err(format!("Failed to spawn app_process agent: {e}"));
+            }
+        };
 
         let agent_ready = Arc::new(AtomicBool::new(false));
         if let Some(stdout) = child.stdout.take() {
@@ -553,7 +560,7 @@ pub async fn connect_scrcpy_adb(
             });
         }
 
-        Ok((serial, child, agent_ready))
+        Ok((serial, local_port, child, agent_ready))
     })
     .await
     .map_err(|e| format!("ADB scrcpy task join error: {e}"))??;
@@ -588,7 +595,7 @@ pub async fn connect_scrcpy_adb(
                 let _ = stream.set_nodelay(true);
                 let mut probe = [0u8; 2];
                 match tokio::time::timeout(Duration::from_millis(1200), stream.peek(&mut probe)).await {
-                    Ok(Ok(n)) if n >= 2 => {
+                    Ok(Ok(n)) if n >= 1 => {
                         let adb_bcast = guard.adb_path.clone();
                         let ser_bcast = serial.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -610,6 +617,9 @@ pub async fn connect_scrcpy_adb(
                                     "--ez",
                                     "active",
                                     "true",
+                                    "--ei",
+                                    "screen_fps",
+                                    &fps.to_string(),
                                 ])
                                 .output();
                         })
@@ -683,19 +693,25 @@ pub async fn push_or_install_via_adb(serial: String, path: PathBuf) -> Result<St
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
+            // Single-quote shell-escape path and percent-encode URI characters to prevent
+            // breakage on spaces/parentheses or shell command injection.
+            let encoded_name: String = filename
+                .bytes()
+                .flat_map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        vec![b as char]
+                    }
+                    other => format!("%{other:02X}").chars().collect(),
+                })
+                .collect();
+            let file_uri = format!("file:///sdcard/Download/{encoded_name}");
+            let escaped_uri = file_uri.replace('\'', "'\\''");
+            let scan_cmd = format!(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d '{escaped_uri}'"
+            );
             let _ = Command::new(&adb_path)
                 .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-s",
-                    &serial,
-                    "shell",
-                    "am",
-                    "broadcast",
-                    "-a",
-                    "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-                    "-d",
-                    &format!("file://{remote}"),
-                ])
+                .args(["-s", &serial, "shell", &scan_cmd])
                 .output();
             Ok(format!("Pushed to Downloads: {filename}"))
         }

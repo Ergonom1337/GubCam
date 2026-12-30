@@ -13,6 +13,7 @@ use crate::m3e_ui::theme::ThemeMode;
 pub struct AppSettings {
     pub lang_pref: LanguagePref,
     pub theme_mode: ThemeMode,
+    pub listen_port: Option<u16>,
     pub close_to_tray: bool,
     pub show_telemetry_hud: bool,
     pub thermal_guard_enabled: bool,
@@ -20,6 +21,7 @@ pub struct AppSettings {
     pub video_width: u16,
     pub video_height: u16,
     pub video_fps: u16,
+    pub crop_offset: f32,
     pub video_bitrate_kbps: u32,
     pub video_codec: VideoCodec,
     /// `None` = record the active stream directly without switching codec (zero-reencode remux).
@@ -46,6 +48,7 @@ impl Default for AppSettings {
         Self {
             lang_pref: LanguagePref::System,
             theme_mode: ThemeMode::System,
+            listen_port: None,
             close_to_tray: false,
             show_telemetry_hud: true,
             thermal_guard_enabled: true,
@@ -53,6 +56,7 @@ impl Default for AppSettings {
             video_width: 1280,
             video_height: 720,
             video_fps: 30,
+            crop_offset: 0.0,
             video_bitrate_kbps: 0, // 0 = Auto bitrate
             video_codec: VideoCodec::H264,
             recording_codec: None,
@@ -108,6 +112,17 @@ impl AppSettings {
                         _ => ThemeMode::System,
                     };
                 }
+                "listen_port" => {
+                    if let Ok(p) = val.parse::<u16>() {
+                        if p > 0 {
+                            s.listen_port = if p == crate::net::DEFAULT_LISTEN_PORT {
+                                None
+                            } else {
+                                Some(p)
+                            };
+                        }
+                    }
+                }
                 "close_to_tray" => s.close_to_tray = val == "1" || val == "true",
                 "show_telemetry_hud" => s.show_telemetry_hud = val == "1" || val == "true",
                 "thermal_guard" => s.thermal_guard_enabled = val != "0" && val != "false",
@@ -134,6 +149,13 @@ impl AppSettings {
                     if let Ok(f) = val.parse::<u16>() {
                         if (15..=120).contains(&f) {
                             s.video_fps = f;
+                        }
+                    }
+                }
+                "crop_offset" => {
+                    if let Ok(c) = val.parse::<f32>() {
+                        if c.is_finite() {
+                            s.crop_offset = c.clamp(-1.0, 1.0);
                         }
                     }
                 }
@@ -222,10 +244,15 @@ impl AppSettings {
             Some(VideoCodec::H264) => "h264",
             None => "auto",
         };
+        let listen_port_str = self
+            .listen_port
+            .map(|p| p.to_string())
+            .unwrap_or_default();
         let body = format!(
             "# GubCam settings\n\
              lang={lang_str}\n\
              theme={theme_str}\n\
+             listen_port={listen_port_str}\n\
              close_to_tray={}\n\
              show_telemetry_hud={}\n\
              thermal_guard={}\n\
@@ -233,6 +260,7 @@ impl AppSettings {
              video_width={}\n\
              video_height={}\n\
              video_fps={}\n\
+             crop_offset={:.3}\n\
              video_bitrate_kbps={}\n\
              video_codec={codec_str}\n\
              recording_codec={rec_codec_str}\n\
@@ -255,6 +283,7 @@ impl AppSettings {
             self.video_width,
             self.video_height,
             self.video_fps,
+            self.crop_offset,
             self.video_bitrate_kbps,
             u8::from(self.screen_audio_to_speakers),
             u8::from(self.vcam_enabled),
@@ -270,7 +299,21 @@ impl AppSettings {
             u8::from(self.audio_self_monitor),
             self.audio_endpoint_id.as_deref().unwrap_or(""),
         );
-        let _ = std::fs::write(Self::file_path(data_dir), body);
+        let path = Self::file_path(data_dir);
+        let tmp_path = path.with_extension("cfg.tmp");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = std::fs::write(&tmp_path, body) {
+            tracing::warn!(error = %err, path = %tmp_path.display(), "Failed to write temporary settings file");
+            return;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&path);
+            if let Err(err2) = std::fs::rename(&tmp_path, &path) {
+                tracing::warn!(first_err = %err, second_err = %err2, path = %path.display(), "Failed to atomically replace settings file");
+            }
+        }
     }
 }
 
@@ -335,4 +378,45 @@ pub fn pick_folder_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
 #[cfg(not(windows))]
 pub fn pick_folder_dialog(_initial_dir: Option<&Path>) -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_port_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "gubcam_settings_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = AppSettings::default();
+        assert_eq!(s.listen_port, None);
+        s.listen_port = Some(48740);
+        s.save(&dir);
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.listen_port, Some(48740));
+
+        // Saving default port clears explicit override back to None.
+        let mut s_def = loaded;
+        s_def.listen_port = Some(crate::net::DEFAULT_LISTEN_PORT);
+        s_def.save(&dir);
+        assert_eq!(AppSettings::load(&dir).listen_port, None);
+
+        // Invalid values (0 and >65535) are ignored.
+        std::fs::write(AppSettings::file_path(&dir), "listen_port=0\n").unwrap();
+        assert_eq!(AppSettings::load(&dir).listen_port, None);
+        std::fs::write(AppSettings::file_path(&dir), "listen_port=70000\n").unwrap();
+        assert_eq!(AppSettings::load(&dir).listen_port, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -110,9 +110,11 @@ pub struct MediaRecorder {
     expected_codec: Option<VideoCodec>,
     codec_confirmed: bool,
     audio_codec: Option<AudioCodec>,
+    audio_channels: u8,
     cached_vps: Option<Vec<u8>>,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
+    csd_dirty: bool,
     header_written: bool,
     segment_size_pos: u64,
     segment_data_start: u64,
@@ -221,9 +223,11 @@ impl MediaRecorder {
             expected_codec,
             codec_confirmed,
             audio_codec,
+            audio_channels: 1,
             cached_vps: None,
             cached_sps: None,
             cached_pps: None,
+            csd_dirty: false,
             header_written: false,
             segment_size_pos: 0,
             segment_data_start: 0,
@@ -257,6 +261,12 @@ impl MediaRecorder {
         }
     }
 
+    pub fn set_audio_channels_if_unwritten(&mut self, channels: u8) {
+        if !self.header_written {
+            self.audio_channels = channels.clamp(1, 2);
+        }
+    }
+
     /// Updates cached stream parameters and CSD when a `VideoConfig` arrives.
     pub fn on_video_config(
         &mut self,
@@ -277,12 +287,30 @@ impl MediaRecorder {
             self.cached_vps = None;
             self.cached_sps = None;
             self.cached_pps = None;
+            self.csd_dirty = false;
             self.codec_confirmed = true;
             self.prime_csd_annexb(csd_annexb);
             VideoConfigOutcome::Accepted
         } else if codec == self.video_codec {
+            let dims_changed = (width >= 2 && width != self.width)
+                || (height >= 2 && height != self.height);
+            let prev_vps = self.cached_vps.clone();
+            let prev_sps = self.cached_sps.clone();
+            let prev_pps = self.cached_pps.clone();
             self.prime_csd_annexb(csd_annexb);
-            VideoConfigOutcome::Accepted
+            if self.cached_vps != prev_vps
+                || self.cached_sps != prev_sps
+                || self.cached_pps != prev_pps
+            {
+                self.csd_dirty = true;
+            }
+            if dims_changed {
+                self.width = width;
+                self.height = height;
+                VideoConfigOutcome::CodecChangedNeedsSplit
+            } else {
+                VideoConfigOutcome::Accepted
+            }
         } else {
             VideoConfigOutcome::CodecChangedNeedsSplit
         }
@@ -364,7 +392,50 @@ impl MediaRecorder {
         }
 
         let ts_ms = self.relative_ms(pts_us);
-        let mut avcc = Vec::with_capacity(annexb.len() + nals.len() * 4);
+        let mut avcc = Vec::with_capacity(annexb.len() + nals.len() * 4 + 128);
+        if detected_idr && self.csd_dirty {
+            let mut has_sps = false;
+            let mut has_pps = false;
+            let mut has_vps = false;
+            for n in &nals {
+                if n.is_empty() {
+                    continue;
+                }
+                if self.video_codec == VideoCodec::Hevc {
+                    match (n[0] >> 1) & 0x3F {
+                        32 => has_vps = true,
+                        33 => has_sps = true,
+                        34 => has_pps = true,
+                        _ => {}
+                    }
+                } else {
+                    match n[0] & 0x1F {
+                        7 => has_sps = true,
+                        8 => has_pps = true,
+                        _ => {}
+                    }
+                }
+            }
+            if self.video_codec == VideoCodec::Hevc && !has_vps {
+                if let Some(ref vps) = self.cached_vps {
+                    avcc.extend_from_slice(&(vps.len() as u32).to_be_bytes());
+                    avcc.extend_from_slice(vps);
+                }
+            }
+            if !has_sps {
+                if let Some(ref sps) = self.cached_sps {
+                    avcc.extend_from_slice(&(sps.len() as u32).to_be_bytes());
+                    avcc.extend_from_slice(sps);
+                }
+            }
+            if !has_pps {
+                if let Some(ref pps) = self.cached_pps {
+                    avcc.extend_from_slice(&(pps.len() as u32).to_be_bytes());
+                    avcc.extend_from_slice(pps);
+                }
+            }
+            self.csd_dirty = false;
+        }
         for nal in nals {
             if nal.is_empty() {
                 continue;
@@ -377,10 +448,12 @@ impl MediaRecorder {
             return;
         }
 
+        // Keep Matroska Cluster timestamps strictly monotonic: only split backwards if
+        // offset exceeds SimpleBlock's signed i16 range (-32768 ms).
         if !self.cluster_open
             || (detected_idr && ts_ms.saturating_sub(self.cluster_base_ms) >= 500)
             || ts_ms.saturating_sub(self.cluster_base_ms) >= 2_000
-            || ts_ms < self.cluster_base_ms
+            || ts_ms < self.cluster_base_ms.saturating_sub(32_767)
         {
             if let Err(err) = self.flush_cluster() {
                 tracing::warn!(error = %err, "Failed to flush MKV cluster (video)");
@@ -408,7 +481,7 @@ impl MediaRecorder {
         let ts_ms = self.audio_relative_ms(pts_us);
         if !self.cluster_open
             || ts_ms.saturating_sub(self.cluster_base_ms) >= 2_000
-            || ts_ms < self.cluster_base_ms
+            || ts_ms < self.cluster_base_ms.saturating_sub(32_767)
         {
             if let Err(err) = self.flush_cluster() {
                 tracing::warn!(error = %err, "Failed to flush MKV cluster (audio)");
@@ -475,9 +548,10 @@ impl MediaRecorder {
 
     fn audio_relative_ms(&mut self, pts_us: u64) -> u64 {
         let base = *self.base_pts_us.get_or_insert(pts_us);
+        let expected_now_us = base.saturating_add(self.last_ts_ms.saturating_mul(1000));
         let offset = *self.audio_pts_offset_us.get_or_insert_with(|| {
-            if pts_us.abs_diff(base) > 10_000_000 {
-                (pts_us as i128 - (base as i128 + (self.last_ts_ms as i128) * 1000))
+            if pts_us.abs_diff(expected_now_us) > 2_000_000 {
+                (pts_us as i128 - expected_now_us as i128)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64
             } else {
                 0
@@ -565,9 +639,10 @@ impl MediaRecorder {
 
         // Optional Audio TrackEntry (Track 2)
         if let Some(acodec) = self.audio_codec {
+            let ch = self.audio_channels.clamp(1, 2);
             let mut audio_settings = Vec::with_capacity(24);
             push_f64_elem(&mut audio_settings, &[0xB5], 48_000.0); // SamplingFrequency
-            push_uint_elem(&mut audio_settings, &[0x9F], 1); // Channels
+            push_uint_elem(&mut audio_settings, &[0x9F], u64::from(ch)); // Channels
             push_uint_elem(&mut audio_settings, &[0x62, 0x64], 16); // BitDepth
 
             let mut a_track = Vec::with_capacity(128);
@@ -578,7 +653,7 @@ impl MediaRecorder {
             match acodec {
                 AudioCodec::Opus => {
                     push_str_elem(&mut a_track, &[0x86], "A_OPUS");
-                    let opus_head = build_opus_head_mono_48k();
+                    let opus_head = build_opus_head_48k(ch);
                     push_bin_elem(&mut a_track, &[0x63, 0xA2], &opus_head);
                     push_uint_elem(&mut a_track, &[0x56, 0xAA], 6_500_000); // CodecDelay 6.5ms
                     push_uint_elem(&mut a_track, &[0x56, 0xBB], 80_000_000); // SeekPreRoll 80ms
@@ -730,11 +805,11 @@ fn build_hvcc_config(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_opus_head_mono_48k() -> [u8; 19] {
+fn build_opus_head_48k(channels: u8) -> [u8; 19] {
     let mut head = [0u8; 19];
     head[0..8].copy_from_slice(b"OpusHead");
     head[8] = 1; // version
-    head[9] = 1; // channel count
+    head[9] = channels.clamp(1, 2); // channel count
     head[10..12].copy_from_slice(&312u16.to_le_bytes()); // pre-skip (6.5 ms @ 48kHz)
     head[12..16].copy_from_slice(&48_000u32.to_le_bytes()); // input sample rate
     head[16..18].copy_from_slice(&0i16.to_le_bytes()); // output gain
@@ -1244,6 +1319,40 @@ mod tests {
         assert_eq!(rec.last_ts_ms, 40);
         let summary = rec.finish().expect("finish");
         assert_eq!(summary.audio_frames, 3);
+        let _ = std::fs::remove_file(&summary.path);
+    }
+
+    #[test]
+    fn slightly_late_audio_keeps_cluster_timestamps_monotonic() {
+        let dir = test_tmp_dir();
+        let stem = "rec_monotonic_clusters";
+        let mut rec = MediaRecorder::start_unique(
+            &dir,
+            stem,
+            640,
+            360,
+            30,
+            VideoCodec::H264,
+            None,
+            Some(AudioCodec::Opus),
+        )
+        .expect("start");
+        let idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9,
+            0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        rec.push_video_annexb(&idr, true, 0);
+        // Open new video cluster at 2000 ms.
+        rec.push_video_annexb(&idr, true, 2_000_000);
+        assert_eq!(rec.cluster_base_ms, 2000);
+        // Audio packet slightly earlier than new video cluster (1980 ms) must stay in the
+        // current cluster (signed i16 rel_ms = -20) instead of opening a backwards cluster!
+        rec.push_audio(&[0xFC, 0xFF, 0xFE], 1_980_000);
+        assert_eq!(rec.cluster_base_ms, 2000);
+        let summary = rec.finish().expect("finish");
+        assert_eq!(summary.video_frames, 2);
+        assert_eq!(summary.audio_frames, 1);
         let _ = std::fs::remove_file(&summary.path);
     }
 }

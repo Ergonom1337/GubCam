@@ -29,8 +29,71 @@ pub const AEAD_TAG_LEN: usize = 16;
 pub const ENCRYPTED_OVERHEAD: usize = AEAD_NONCE_COUNTER_LEN + AEAD_TAG_LEN; // 24 B
 
 const HKDF_INFO: &[u8] = b"gubcam-v1-aead-keys";
+const AUTH_PROOF_DOMAIN: &[u8] = b"gubcam-v1-auth-proof";
 const DIR_CLIENT_TO_HOST: u8 = 1;
 const DIR_HOST_TO_CLIENT: u8 = 2;
+
+/// Incremental SHA-256 hasher re-exported from `core-proto` so host/client avoid
+/// pulling duplicate `sha2` crate dependencies.
+pub struct Sha256Digest(sha2::Sha256);
+
+impl Sha256Digest {
+    pub fn new() -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        use sha2::Digest;
+        let d = self.0.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d);
+        out
+    }
+}
+
+impl Default for Sha256Digest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Computes the handshake authentication proof binding a pairing token to both session nonces.
+pub fn compute_auth_proof(token: &[u8], nonce_c: &[u8; 16], nonce_s: &[u8; 16]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    hasher.update(AUTH_PROOF_DOMAIN);
+    hasher.update(token);
+    hasher.update(nonce_c);
+    hasher.update(nonce_s);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Constant-time verification of a peer's handshake authentication proof.
+pub fn verify_auth_proof(
+    proof: &[u8],
+    token: &[u8],
+    nonce_c: &[u8; 16],
+    nonce_s: &[u8; 16],
+) -> bool {
+    if token.is_empty() || proof.len() != 32 {
+        return false;
+    }
+    let expected = compute_auth_proof(token, nonce_c, nonce_s);
+    let mut diff = 0u8;
+    for (a, b) in proof.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
@@ -92,9 +155,23 @@ impl EphemeralKeypair {
         salt[0..16].copy_from_slice(nonce_c);
         salt[16..32].copy_from_slice(nonce_s);
 
+        // Bind both ephemeral X25519 public keys into HKDF info to prevent key-substitution attacks.
+        let mut info = Vec::with_capacity(HKDF_INFO.len() + 64);
+        info.extend_from_slice(HKDF_INFO);
+        match role {
+            SessionRole::Client => {
+                info.extend_from_slice(&self.public);
+                info.extend_from_slice(peer_public);
+            }
+            SessionRole::Server => {
+                info.extend_from_slice(peer_public);
+                info.extend_from_slice(&self.public);
+            }
+        }
+
         let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
         let mut okm = [0u8; 64];
-        hk.expand(HKDF_INFO, &mut okm)
+        hk.expand(&info, &mut okm)
             .map_err(|_| ProtoError::Crypto("HKDF expand failed".to_string()))?;
 
         let (tx_key, rx_key, tx_dir, rx_dir) = match role {
@@ -426,5 +503,20 @@ mod tests {
         let nc = random_nonce16().unwrap();
         let ns = random_nonce16().unwrap();
         assert!(kp.derive_session_cipher(&[0u8; 32], &nc, &ns, SessionRole::Client).is_err());
+    }
+
+    #[test]
+    fn auth_proof_roundtrip_and_tamper_rejection() {
+        let token = b"super-secret-qr-token";
+        let nc = random_nonce16().unwrap();
+        let ns = random_nonce16().unwrap();
+        let proof = compute_auth_proof(token, &nc, &ns);
+        assert!(verify_auth_proof(&proof, token, &nc, &ns));
+        assert!(!verify_auth_proof(&proof, b"wrong-token", &nc, &ns));
+        assert!(!verify_auth_proof(&proof, b"", &nc, &ns));
+        assert!(!verify_auth_proof(&proof[..16], token, &nc, &ns));
+        let mut bad = proof;
+        bad[0] ^= 0x01;
+        assert!(!verify_auth_proof(&bad, token, &nc, &ns));
     }
 }

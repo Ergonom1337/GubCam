@@ -475,6 +475,37 @@ fn strip_extended_prefix(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
+/// Encodes a PowerShell script as UTF-16LE standard Base64 for `-EncodedCommand`
+/// so paths with spaces/quotes never break command-line escaping.
+#[cfg(any(windows, test))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
     use crate::net::VCamInstallOutcome;
@@ -512,11 +543,12 @@ fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
              New-Item -Path 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Force | Out-Null; \
              New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Name 'RingPath' -Value $ring -PropertyType String -Force | Out-Null; \
              New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Name 'DllPath' -Value $dll -PropertyType String -Force | Out-Null; \
-             & regsvr32.exe /s $dll; \
-             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; \
+             $rp = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', ('\"' + $dll + '\"')) -Wait -PassThru; \
+             if ($rp.ExitCode -ne 0) {{ exit $rp.ExitCode }}; \
              if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\Installer') {{ New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\Installer' -Name 'VCamInstalled' -Value 1 -PropertyType DWord -Force | Out-Null }}"
         );
-        format!("-NoProfile -ExecutionPolicy Bypass -Command \"{inline}\"")
+        let encoded = encode_powershell_utf16le_base64(&inline);
+        format!("-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}")
     };
 
     let params_wide: Vec<u16> = ps_args.encode_utf16().chain(std::iter::once(0)).collect();
@@ -556,8 +588,12 @@ fn run_vcam_installer_elevated() -> crate::net::VCamInstallOutcome {
         let _ = CloseHandle(sei.hProcess);
     }
 
-    if exit_code == 0 && VirtualCameraSession::is_clsid_registered() {
-        VCamInstallOutcome::Success
+    if exit_code == 0 {
+        if VirtualCameraSession::is_clsid_registered() {
+            VCamInstallOutcome::Success
+        } else {
+            VCamInstallOutcome::Failed("CLSID was not registered in HKLM".to_string())
+        }
     } else {
         VCamInstallOutcome::Failed(format!("exit code {exit_code}"))
     }
@@ -589,15 +625,16 @@ fn run_vcam_uninstaller_elevated() -> crate::net::VCamInstallOutcome {
                if ($p.PSObject.Properties.Name -contains 'DllPath' -and -not [string]::IsNullOrWhiteSpace($p.DllPath)) {{ $dll=[string]$p.DllPath }}; \
                if ($p.PSObject.Properties.Name -contains 'RingPath' -and -not [string]::IsNullOrWhiteSpace($p.RingPath)) {{ $ring=[string]$p.RingPath }} \
              }}; \
-             if (-not [string]::IsNullOrWhiteSpace($dll) -and (Test-Path $dll -PathType Leaf)) {{ & regsvr32.exe /u /s $dll | Out-Null }}; \
+             if (-not [string]::IsNullOrWhiteSpace($dll) -and (Test-Path -LiteralPath $dll -PathType Leaf)) {{ $null = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/u', '/s', ('\"' + $dll + '\"')) -Wait -PassThru }}; \
              if (Test-Path \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\") {{ Remove-Item \"HKLM:\\SOFTWARE\\Classes\\CLSID\\$clsid\" -Recurse -Force }}; \
              if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\VCam') {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam\\VCam' -Recurse -Force }}; \
              if (Test-Path 'HKLM:\\SOFTWARE\\GubCam\\Installer') {{ New-ItemProperty -Path 'HKLM:\\SOFTWARE\\GubCam\\Installer' -Name 'VCamInstalled' -Value 0 -PropertyType DWord -Force | Out-Null }}; \
              if ((Test-Path 'HKLM:\\SOFTWARE\\GubCam') -and @(Get-ChildItem 'HKLM:\\SOFTWARE\\GubCam' -ErrorAction SilentlyContinue).Count -eq 0 -and (Get-Item 'HKLM:\\SOFTWARE\\GubCam').ValueCount -eq 0) {{ try {{ Remove-Item 'HKLM:\\SOFTWARE\\GubCam' -Force -ErrorAction Stop }} catch {{}} }}; \
-             if (-not [string]::IsNullOrWhiteSpace($ring) -and (Test-Path $ring -PathType Leaf)) {{ try {{ Remove-Item $ring -Force -ErrorAction Stop }} catch {{}} }}; \
+             if (-not [string]::IsNullOrWhiteSpace($ring) -and (Test-Path -LiteralPath $ring -PathType Leaf)) {{ try {{ Remove-Item -LiteralPath $ring -Force -ErrorAction Stop }} catch {{}} }}; \
              exit 0"
         );
-        format!("-NoProfile -ExecutionPolicy Bypass -Command \"{inline}\"")
+        let encoded = encode_powershell_utf16le_base64(&inline);
+        format!("-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}")
     };
 
     let params_wide: Vec<u16> = ps_args.encode_utf16().chain(std::iter::once(0)).collect();
@@ -766,5 +803,14 @@ mod tests {
         drop(host);
         drop(consumer);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn powershell_utf16le_base64_matches_expected() {
+        // UTF-16LE encoding of "Write-Host 'ok'" verified against .NET Convert.ToBase64String.
+        assert_eq!(
+            encode_powershell_utf16le_base64("Write-Host 'ok'"),
+            "VwByAGkAdABlAC0ASABvAHMAdAAgACcAbwBrACcA"
+        );
     }
 }

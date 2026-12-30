@@ -14,7 +14,7 @@ use core_proto::{
     clipboard_text_hash, AudioConfigPayload, CameraCapabilitiesReport, CameraControlCmd,
     ClipboardOrigin, ClipboardSet, ExposureMode, KeyAction, KeyCodeEvent, OperatingMode,
     ScrollEvent, SystemControlEvent, TextInjectEvent, TouchAction, TouchPointerEvent, VideoCodec,
-    WhiteBalanceMode, POINTER_ID_MOUSE, POINTER_ID_VIRTUAL_FINGER,
+    POINTER_ID_MOUSE, POINTER_ID_VIRTUAL_FINGER,
 };
 use egui::{
     Align2, CentralPanel, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame,
@@ -199,7 +199,51 @@ fn refresh_frameless_window_frame(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 fn refresh_frameless_window_frame(_window: &Window) {}
 
+#[cfg(target_os = "windows")]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self { active: ok }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct HighResTimerGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        Self
+    }
+}
+
 const TOOLBAR_AUTOHIDE_MS: u64 = 3500;
+const CAMERA_JITTER_CUSHION_USB_MS: f32 = 16.0;
+const CAMERA_JITTER_CUSHION_WIFI_INIT_MS: f32 = 85.0;
 
 /// Parsed CLI options for the GubCam Windows host.
 #[derive(Debug, Clone)]
@@ -225,6 +269,7 @@ struct MainWindowState {
     egui_state: EguiWinitState,
     egui_renderer: EguiRenderer,
     preview_tex_id: egui::TextureId,
+    registered_master_gen: u64,
     brand_logo_tex_id: Option<egui::TextureId>,
     minimized: bool,
 }
@@ -233,6 +278,7 @@ struct CleanFeedState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    minimized: bool,
 }
 
 /// Top-level `winit 0.30` application state.
@@ -261,6 +307,12 @@ pub struct GubCamApp {
     egui_repaint_at: Option<Instant>,
     last_main_redraw: Instant,
     main_force_redraw: bool,
+    pending_video_present: bool,
+    pace_anchor_pts_us: Option<u64>,
+    pace_anchor_wall: Instant,
+    pace_cushion_ms: f32,
+    next_video_present_at: Option<Instant>,
+    _high_res_timer: HighResTimerGuard,
     last_activity_at: Instant,
     usb_hint_banner: Option<String>,
     host_supports_hevc: bool,
@@ -276,6 +328,14 @@ pub struct GubCamApp {
     diag_upload_count: u32,
     diag_vcam_dispatches: u32,
     diag_cf_presents: u32,
+    diag_last_upload_at: Option<Instant>,
+    diag_up_max_us: u32,
+    diag_last_present_at: Option<Instant>,
+    diag_pres_max_us: u32,
+    diag_pres_hitches: u32,
+    diag_ren_max_us: u32,
+    diag_pacer_reanchors: u32,
+    diag_pacer_catchups: u32,
 
     // Recording codec override (None = remux active stream)
     recording_codec: Option<VideoCodec>,
@@ -296,7 +356,8 @@ pub struct GubCamApp {
     auto_started: bool,
 
     // Mode 3 (scrcpy) interactive state
-    wireless_adb_addr: String,
+    listen_port_input: String,
+    listen_port_error: Option<String>,
     scrcpy_text_input: String,
     scrcpy_screen_off: bool,
     scrcpy_stay_awake: bool,
@@ -321,7 +382,7 @@ pub struct GubCamApp {
     // Operating mode & Audio Studio state
     operating_mode: OperatingMode,
     awaiting_mode_frame: bool,
-    waiting_for_mode_video_config: bool,
+    waiting_for_mode_video_config_until: Option<Instant>,
     usb_mode_sticky: bool,
     dsp_cfg: DspConfig,
     use_opus_loopback: bool,
@@ -346,7 +407,6 @@ pub struct GubCamApp {
     torch_enabled: bool,
     zoom_ratio: f32,
     ev_comp: f32,
-    wb_mode: usize,
     telemetry: TelemetrySnapshot,
     thermal_guard: ThermalGuard,
     show_telemetry_hud: bool,
@@ -372,6 +432,11 @@ pub struct GubCamApp {
     video_width: u16,
     video_height: u16,
     video_fps: u16,
+    preferred_video_width: u16,
+    preferred_video_height: u16,
+    preferred_video_fps: u16,
+    pending_lens_switch: bool,
+    camera_synced_in_session: bool,
     video_bitrate_kbps: u32,
     video_codec: VideoCodec,
     pending_zoom: Option<f32>,
@@ -437,6 +502,7 @@ impl GubCamApp {
             dsp_state.clone(),
             proxy.clone(),
         );
+        let _ = net_tx.try_send(NetCommand::SetQrToken(m3e.pairing_token.clone()));
         if settings.audio_self_monitor {
             let _ = net_tx.try_send(NetCommand::SetSelfMonitor(true));
         }
@@ -507,6 +573,12 @@ impl GubCamApp {
             egui_repaint_at: None,
             last_main_redraw: Instant::now() - Duration::from_secs(1),
             main_force_redraw: true,
+            pending_video_present: false,
+            pace_anchor_pts_us: None,
+            pace_anchor_wall: Instant::now(),
+            pace_cushion_ms: CAMERA_JITTER_CUSHION_USB_MS,
+            next_video_present_at: None,
+            _high_res_timer: HighResTimerGuard::new(),
             last_activity_at: Instant::now(),
             usb_hint_banner: None,
             host_supports_hevc,
@@ -520,6 +592,14 @@ impl GubCamApp {
             diag_upload_count: 0,
             diag_vcam_dispatches: 0,
             diag_cf_presents: 0,
+            diag_last_upload_at: None,
+            diag_up_max_us: 0,
+            diag_last_present_at: None,
+            diag_pres_max_us: 0,
+            diag_pres_hitches: 0,
+            diag_ren_max_us: 0,
+            diag_pacer_reanchors: 0,
+            diag_pacer_catchups: 0,
             recording_codec: if host_supports_hevc {
                 settings.recording_codec
             } else {
@@ -534,7 +614,8 @@ impl GubCamApp {
             scrcpy_loopback_stop: None,
             scrcpy_loopback_thread: None,
             auto_started: false,
-            wireless_adb_addr: String::new(),
+            listen_port_input: listen_port.to_string(),
+            listen_port_error: None,
             scrcpy_text_input: String::new(),
             scrcpy_screen_off: false,
             scrcpy_stay_awake: false,
@@ -555,7 +636,7 @@ impl GubCamApp {
             cf_pinch_active: false,
             operating_mode: initial_mode,
             awaiting_mode_frame: false,
-            waiting_for_mode_video_config: false,
+            waiting_for_mode_video_config_until: None,
             usb_mode_sticky: false,
             dsp_cfg: initial_dsp,
             use_opus_loopback: true,
@@ -568,7 +649,10 @@ impl GubCamApp {
             vcam_install_prompt_open,
             vcam_prompt_dont_show_again: false,
             vcam_op_in_progress: None,
-            grade: ColorGradeParams::default(),
+            grade: ColorGradeParams {
+                crop_offset: settings.crop_offset,
+                ..ColorGradeParams::default()
+            },
             selected_lut_preset: LutPreset::None,
             custom_luts,
             selected_custom_lut: None,
@@ -576,7 +660,6 @@ impl GubCamApp {
             torch_enabled: false,
             zoom_ratio: 1.0,
             ev_comp: 0.0,
-            wb_mode: 0,
             telemetry: TelemetrySnapshot::default(),
             thermal_guard: ThermalGuard::new(
                 settings.video_width,
@@ -606,6 +689,11 @@ impl GubCamApp {
             video_width: settings.video_width,
             video_height: settings.video_height,
             video_fps: settings.video_fps,
+            preferred_video_width: settings.video_width,
+            preferred_video_height: settings.video_height,
+            preferred_video_fps: settings.video_fps,
+            pending_lens_switch: false,
+            camera_synced_in_session: false,
             video_bitrate_kbps: settings.video_bitrate_kbps,
             video_codec: if host_supports_hevc {
                 settings.video_codec
@@ -786,7 +874,9 @@ impl GubCamApp {
         // Keep the texture handle alive for the lifetime of the app via forget (static icon).
         std::mem::forget(brand_logo_handle);
 
+        let initial_master_gen = renderer.master_generation();
         self.renderer = Some(renderer);
+        let start_hidden = self.config.start_in_tray;
         self.main_win = Some(MainWindowState {
             window,
             surface,
@@ -795,10 +885,11 @@ impl GubCamApp {
             egui_state,
             egui_renderer,
             preview_tex_id,
+            registered_master_gen: initial_master_gen,
             brand_logo_tex_id,
-            minimized: false,
+            minimized: start_hidden,
         });
-        self.main_window_hidden = false;
+        self.main_window_hidden = start_hidden;
         Ok(())
     }
 
@@ -849,13 +940,48 @@ impl GubCamApp {
         if self.diag_window_start.elapsed() < Duration::from_secs(1) {
             return;
         }
-        tracing::info!(
+        let pipe = self.frame_slot.take_diag_snapshot();
+        // Adapt jitter cushion dynamically to measured true transport jitter (rx_dt - pts_dt):
+        // USB stays ultra-low-latency (~16..32 ms), Wi-Fi Camera absorbs 48..105 ms bursts,
+        // and Wi-Fi Screen Mirror absorbs 38..75 ms bursts without being skewed by static-screen pauses.
+        if matches!(
+            self.operating_mode,
+            OperatingMode::CameraAudio | OperatingMode::ScreenMirror
+        ) && (self.operating_mode == OperatingMode::CameraAudio || self.diag_camera_frames >= 20)
+            && pipe.rx_max_ms > 0.5
+        {
+            let is_wifi = self.transport_label.contains("TCP")
+                && !self.transport_label.contains("USB")
+                && !self.transport_label.contains("ADB");
+            let target = if !is_wifi {
+                (pipe.jit_max_ms * 1.1 + 12.0).clamp(CAMERA_JITTER_CUSHION_USB_MS, 32.0)
+            } else if self.operating_mode == OperatingMode::ScreenMirror {
+                (pipe.jit_max_ms * 1.2 + 22.0).clamp(38.0, 75.0)
+            } else {
+                (pipe.jit_max_ms * 1.25 + 24.0).clamp(48.0, 105.0)
+            };
+            let alpha = if target > self.pace_cushion_ms { 0.30 } else { 0.08 };
+            self.pace_cushion_ms = self.pace_cushion_ms * (1.0 - alpha) + target * alpha;
+        }
+        tracing::debug!(
             camera_fps = self.diag_camera_frames,
             render_fps = self.diag_render_presents,
             upload_count = self.diag_upload_count,
+            rx_max_ms = format_args!("{:.1}", pipe.rx_max_ms),
+            jit_max_ms = format_args!("{:.1}", pipe.jit_max_ms),
+            rx_hitches = pipe.rx_hitches,
+            cushion_ms = self.pace_cushion_ms.round() as u32,
+            dec_max_ms = format_args!("{:.1}", pipe.dec_max_ms),
+            up_max_ms = format_args!("{:.1}", self.diag_up_max_us as f32 / 1000.0),
+            pres_max_ms = format_args!("{:.1}", self.diag_pres_max_us as f32 / 1000.0),
+            pres_hitches = self.diag_pres_hitches,
+            ren_max_ms = format_args!("{:.1}", self.diag_ren_max_us as f32 / 1000.0),
+            slot_evicts = pipe.slot_evicts,
+            q_max = pipe.slot_q_max,
+            reanchors = self.diag_pacer_reanchors,
+            catchups = self.diag_pacer_catchups,
             vcam_dispatches = self.diag_vcam_dispatches,
             cf_presents = self.diag_cf_presents,
-            cf_readbacks = 0u32,
             "Perf telemetry (1s)"
         );
         self.diag_window_start = Instant::now();
@@ -864,21 +990,42 @@ impl GubCamApp {
         self.diag_upload_count = 0;
         self.diag_vcam_dispatches = 0;
         self.diag_cf_presents = 0;
+        self.diag_up_max_us = 0;
+        self.diag_pres_max_us = 0;
+        self.diag_pres_hitches = 0;
+        self.diag_ren_max_us = 0;
+        self.diag_pacer_reanchors = 0;
+        self.diag_pacer_catchups = 0;
     }
 
     fn reset_perf_telemetry(&mut self) {
+        let _ = self.frame_slot.take_diag_snapshot();
         self.diag_window_start = Instant::now();
         self.diag_camera_frames = 0;
         self.diag_render_presents = 0;
         self.diag_upload_count = 0;
         self.diag_vcam_dispatches = 0;
         self.diag_cf_presents = 0;
+        self.diag_last_upload_at = None;
+        self.diag_up_max_us = 0;
+        self.diag_last_present_at = None;
+        self.diag_pres_max_us = 0;
+        self.diag_pres_hitches = 0;
+        self.diag_ren_max_us = 0;
+        self.diag_pacer_reanchors = 0;
+        self.diag_pacer_catchups = 0;
     }
 
     fn is_live_video_streaming(&self) -> bool {
         self.operating_mode != OperatingMode::AudioOnly
             && self.conn_state == ConnectionState::Streaming
             && self.renderer.as_ref().is_some_and(|r| r.has_live_frame())
+    }
+
+    fn reset_video_pacer(&mut self) {
+        self.pace_anchor_pts_us = None;
+        self.next_video_present_at = None;
+        self.pending_video_present = false;
     }
 
     fn request_main_redraw_paced(&mut self) {
@@ -897,14 +1044,27 @@ impl GubCamApp {
         }
     }
 
+    fn request_main_redraw_for_video(&mut self) {
+        let Some(main) = &self.main_win else {
+            return;
+        };
+        if main.minimized || self.main_window_hidden {
+            self.pending_video_present = false;
+            return;
+        }
+        self.pending_video_present = true;
+        main.window.request_redraw();
+    }
+
     fn request_clean_feed_redraw_paced(&mut self) {
         let Some(cf) = &self.clean_feed else {
             return;
         };
-        if self.last_cf_redraw.elapsed() >= Duration::from_millis(14) {
-            self.last_cf_redraw = Instant::now();
-            cf.window.request_redraw();
+        if cf.minimized || cf.surface_config.width == 0 || cf.surface_config.height == 0 {
+            return;
         }
+        self.last_cf_redraw = Instant::now();
+        cf.window.request_redraw();
     }
 
     fn open_clean_feed(&mut self, event_loop: &ActiveEventLoop) {
@@ -987,6 +1147,7 @@ impl GubCamApp {
             window,
             surface,
             surface_config,
+            minimized: false,
         });
     }
 
@@ -1035,6 +1196,7 @@ impl GubCamApp {
 
     fn clear_live_preview(&mut self) {
         self.frame_slot.discard();
+        self.reset_video_pacer();
         self.vcam.set_video_source_active(false);
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_frame();
@@ -1280,16 +1442,24 @@ impl GubCamApp {
             self.clear_live_preview();
             if is_live {
                 self.awaiting_mode_frame = true;
-                self.waiting_for_mode_video_config = prev_mode == OperatingMode::CameraAudio;
+                self.waiting_for_mode_video_config_until = if prev_mode == OperatingMode::CameraAudio {
+                    Some(Instant::now() + Duration::from_millis(2500))
+                } else {
+                    None
+                };
             }
         } else if cam_audio_swap && is_live {
             self.frame_slot.discard();
             self.awaiting_mode_frame = mode == OperatingMode::CameraAudio;
-            self.waiting_for_mode_video_config = false;
+            self.waiting_for_mode_video_config_until = None;
         } else {
             self.clear_live_preview();
-            self.waiting_for_mode_video_config =
-                is_live && prev_mode == OperatingMode::ScreenMirror && mode == OperatingMode::CameraAudio;
+            self.waiting_for_mode_video_config_until =
+                if is_live && prev_mode == OperatingMode::ScreenMirror && mode == OperatingMode::CameraAudio {
+                    Some(Instant::now() + Duration::from_millis(2500))
+                } else {
+                    None
+                };
         }
 
         if mode == OperatingMode::ScreenMirror {
@@ -1312,9 +1482,9 @@ impl GubCamApp {
             self.conn_state = ConnectionState::Connecting;
             self.usb_mode_sticky = true;
             self.awaiting_mode_frame = true;
-            self.waiting_for_mode_video_config = true;
+            self.waiting_for_mode_video_config_until =
+                Some(Instant::now() + Duration::from_millis(2500));
             let _ = self.net_tx.try_send(NetCommand::ConnectScrcpyAdb {
-                wireless_addr: None,
                 max_size: 1920,
                 fps: 60,
                 audio: true,
@@ -1328,7 +1498,11 @@ impl GubCamApp {
             self.conn_state = ConnectionState::Connecting;
             self.usb_mode_sticky = true;
             self.awaiting_mode_frame = mode != OperatingMode::AudioOnly;
-            self.waiting_for_mode_video_config = mode == OperatingMode::CameraAudio;
+            self.waiting_for_mode_video_config_until = if mode == OperatingMode::CameraAudio {
+                Some(Instant::now() + Duration::from_millis(2500))
+            } else {
+                None
+            };
             let _ = self.net_tx.try_send(NetCommand::ConnectUsbAdb { mode });
         } else if is_live {
             let _ = self.net_tx.try_send(NetCommand::SetOperatingMode {
@@ -1350,23 +1524,134 @@ impl GubCamApp {
     }
 
     fn process_pending_frame(&mut self) {
+        if let Some(until) = self.waiting_for_mode_video_config_until {
+            if Instant::now() >= until {
+                tracing::debug!("waiting_for_mode_video_config timed out; resuming video frames");
+                self.waiting_for_mode_video_config_until = None;
+            }
+        }
         if self.operating_mode == OperatingMode::AudioOnly
             || !matches!(
                 self.conn_state,
                 ConnectionState::Connected | ConnectionState::Streaming
             )
-            || self.waiting_for_mode_video_config
+            || self.waiting_for_mode_video_config_until.is_some()
         {
             self.frame_slot.discard();
+            self.reset_video_pacer();
             return;
         }
-        let Some(frame) = self.frame_slot.take() else {
+
+        let qlen = self.frame_slot.len();
+        if qlen == 0 {
+            self.next_video_present_at = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let is_wifi_transport = self.transport_label.contains("TCP")
+            && !self.transport_label.contains("USB")
+            && !self.transport_label.contains("ADB");
+        let use_pts_pacer = !self.is_loopback_running()
+            && (self.operating_mode == OperatingMode::CameraAudio
+                || (self.operating_mode == OperatingMode::ScreenMirror && is_wifi_transport));
+        let effective_fps = if self.operating_mode == OperatingMode::ScreenMirror {
+            60
+        } else {
+            self.video_fps
+        };
+        let frame = if use_pts_pacer {
+            let Some(pts_us) = self.frame_slot.peek_pts_us() else {
+                self.next_video_present_at = None;
+                return;
+            };
+            if pts_us == 0 {
+                self.next_video_present_at = None;
+                self.frame_slot.take()
+            } else {
+                let reanchor = match self.pace_anchor_pts_us {
+                    None => true,
+                    Some(a) => pts_us < a || pts_us.saturating_sub(a) > 250_000,
+                };
+                if reanchor {
+                    let is_screen_wake = self.operating_mode == OperatingMode::ScreenMirror
+                        && self.pace_anchor_pts_us.is_some();
+                    self.diag_pacer_reanchors = self.diag_pacer_reanchors.saturating_add(1);
+                    if is_screen_wake {
+                        // Static-screen wake in Wi-Fi Screen Mirror: present the first interactive
+                        // frame immediately with zero artificial 90ms freeze, then rebuild a small
+                        // ~24ms cushion smoothly for the following scroll frames.
+                        self.pace_anchor_pts_us = Some(pts_us);
+                        self.pace_anchor_wall = now + Duration::from_millis(24);
+                        self.next_video_present_at = None;
+                        self.frame_slot.take()
+                    } else {
+                        let cushion = self.pace_cushion_ms.round().max(16.0) as u64;
+                        let due = now + Duration::from_millis(cushion);
+                        self.pace_anchor_pts_us = Some(pts_us);
+                        self.pace_anchor_wall = due;
+                        self.next_video_present_at = Some(due);
+                        return;
+                    }
+                } else {
+                let anchor_pts = self.pace_anchor_pts_us.unwrap();
+                let target = self.pace_anchor_wall
+                    + Duration::from_micros(pts_us.saturating_sub(anchor_pts));
+                let frame_ms = if effective_fps >= 50 { 16.67 } else { 33.33 };
+                let target_q = ((self.pace_cushion_ms / frame_ms).ceil() as usize).clamp(2, 7);
+                if qlen >= target_q + 3 {
+                    // Gently catch up (~10% faster) only when buffer exceeds target cushion + 3 frames.
+                    let min_step = if effective_fps >= 50 {
+                        Duration::from_millis(15)
+                    } else {
+                        Duration::from_millis(30)
+                    };
+                    let catchup_due = self.pace_anchor_wall + min_step;
+                    if now + Duration::from_micros(500) >= catchup_due {
+                        self.diag_pacer_catchups = self.diag_pacer_catchups.saturating_add(1);
+                        self.pace_anchor_pts_us = Some(pts_us);
+                        self.pace_anchor_wall = now;
+                        self.frame_slot.take()
+                    } else {
+                        self.next_video_present_at = Some(catchup_due);
+                        return;
+                    }
+                } else if now + Duration::from_micros(500) >= target {
+                    let mut next_wall = target;
+                    if let Some(late) = now.checked_duration_since(target) {
+                        if late > Duration::from_millis(24) {
+                            // After a severe transport stall, rebuild cushion smoothly instead of burst-dumping.
+                            next_wall = now + Duration::from_millis(12);
+                        }
+                    }
+                    self.pace_anchor_pts_us = Some(pts_us);
+                    self.pace_anchor_wall = next_wall;
+                    self.frame_slot.take()
+                } else {
+                    self.next_video_present_at = Some(target);
+                    return;
+                }
+                }
+            }
+        } else {
+            self.next_video_present_at = None;
+            self.frame_slot.take_latest()
+        };
+
+        let Some(frame) = frame else {
             return;
         };
         let Some(renderer) = &mut self.renderer else {
             self.frame_slot.recycle(frame);
             return;
         };
+
+        // Apply per-frame camera orientation atomically with the exact decoded frame so
+        // switching Front <-> Back lenses never flips buffered frames from the previous lens.
+        if self.operating_mode == OperatingMode::CameraAudio && frame.has_frame_orient {
+            renderer.set_sensor_rotation_steps(((frame.sensor_rot_deg % 360) / 90) as u32);
+            renderer.set_front_camera(frame.is_front);
+        }
 
         // Upload Y/UV textures now, and defer the YUV->RGBA pass so the next consumer
         // (Main Window egui pass, Clean Feed blit, or VCam NV12 compute) encodes it in ONE
@@ -1376,6 +1661,29 @@ impl GubCamApp {
         // wgpu::Queue::write_texture copies CPU data synchronously, so `frame` can be recycled immediately.
         self.frame_slot.recycle(frame);
 
+        // Schedule exact wakeup for the next buffered frame if one is already waiting.
+        if use_pts_pacer {
+            if let (Some(next_pts), Some(anchor_pts)) =
+                (self.frame_slot.peek_pts_us(), self.pace_anchor_pts_us)
+            {
+                if next_pts >= anchor_pts && next_pts.saturating_sub(anchor_pts) <= 250_000 {
+                    let next_due = self.pace_anchor_wall
+                        + Duration::from_micros(next_pts.saturating_sub(anchor_pts));
+                    self.next_video_present_at = Some(next_due);
+                } else {
+                    self.next_video_present_at = Some(now);
+                }
+            } else {
+                self.next_video_present_at = None;
+            }
+        }
+
+        let up_now = Instant::now();
+        if let Some(prev_up) = self.diag_last_upload_at {
+            let up_us = up_now.duration_since(prev_up).as_micros().min(u32::MAX as u128) as u32;
+            self.diag_up_max_us = self.diag_up_max_us.max(up_us);
+        }
+        self.diag_last_upload_at = Some(up_now);
         self.diag_camera_frames = self.diag_camera_frames.saturating_add(1);
         self.diag_upload_count = self.diag_upload_count.saturating_add(1);
         self.last_activity_at = Instant::now();
@@ -1387,7 +1695,12 @@ impl GubCamApp {
         self.vcam.set_video_source_active(true);
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_millis(500) {
-            self.measured_fps = self.fps_window_frames as f32 / elapsed.as_secs_f32();
+            let instant_fps = self.fps_window_frames as f32 / elapsed.as_secs_f32();
+            self.measured_fps = if self.measured_fps <= 0.1 {
+                instant_fps
+            } else {
+                self.measured_fps * 0.5 + instant_fps * 0.5
+            };
             self.fps_window_frames = 0;
             self.fps_window_start = Instant::now();
         }
@@ -1418,35 +1731,43 @@ impl GubCamApp {
         }
 
         if let Some(main) = &mut self.main_win {
-            if recreated {
+            let cur_gen = renderer.master_generation();
+            if recreated || main.registered_master_gen != cur_gen {
                 main.egui_renderer.update_egui_texture_from_wgpu_texture(
                     &renderer.device,
                     renderer.master_view(),
                     wgpu::FilterMode::Linear,
                     main.preview_tex_id,
                 );
+                main.registered_master_gen = cur_gen;
             }
         }
         if self.clean_feed.is_some() {
             let (vw, vh) = renderer.video_dimensions();
-            if vw > 0 && vh > 0 && (vw, vh) != self.last_cf_aspect {
-                self.last_cf_aspect = (vw, vh);
-                if let Some(cf) = &self.clean_feed {
-                    let (tw, th) = if vw >= vh {
-                        let cur_w = cf.window.inner_size().width.clamp(360, 1280) as f64;
-                        let nh = (cur_w * vh as f64 / vw as f64).round().max(200.0) as u32;
-                        (cur_w as u32, nh)
-                    } else {
-                        let cur_h = cf.window.inner_size().height.clamp(360, 960) as f64;
-                        let nw = (cur_h * vw as f64 / vh as f64).round().max(200.0) as u32;
-                        (nw, cur_h as u32)
-                    };
-                    let _ = cf.window.request_inner_size(PhysicalSize::new(tw, th));
+            if vw > 0 && vh > 0 {
+                let (old_w, old_h) = self.last_cf_aspect;
+                let aspect_changed = old_w == 0
+                    || old_h == 0
+                    || (vw as u64) * (old_h as u64) != (old_w as u64) * (vh as u64);
+                if aspect_changed {
+                    self.last_cf_aspect = (vw, vh);
+                    if let Some(cf) = &self.clean_feed {
+                        let (tw, th) = if vw >= vh {
+                            let cur_w = cf.window.inner_size().width.clamp(360, 3840) as f64;
+                            let nh = (cur_w * vh as f64 / vw as f64).round().max(200.0) as u32;
+                            (cur_w as u32, nh)
+                        } else {
+                            let cur_h = cf.window.inner_size().height.clamp(360, 3840) as f64;
+                            let nw = (cur_h * vw as f64 / vh as f64).round().max(200.0) as u32;
+                            (nw, cur_h as u32)
+                        };
+                        let _ = cf.window.request_inner_size(PhysicalSize::new(tw, th));
+                    }
                 }
             }
             self.request_clean_feed_redraw_paced();
         }
-        self.request_main_redraw_paced();
+        self.request_main_redraw_for_video();
         self.maybe_log_perf_telemetry();
     }
 
@@ -1517,6 +1838,7 @@ impl GubCamApp {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_color_grade(effective);
             let recreated = renderer.rerender_master();
+            let cur_gen = renderer.master_generation();
             if recreated {
                 if let Some(main) = &mut self.main_win {
                     main.egui_renderer.update_egui_texture_from_wgpu_texture(
@@ -1525,6 +1847,7 @@ impl GubCamApp {
                         wgpu::FilterMode::Linear,
                         main.preview_tex_id,
                     );
+                    main.registered_master_gen = cur_gen;
                 }
             }
             if self.vcam.should_publish_frames() {
@@ -1730,6 +2053,7 @@ impl GubCamApp {
     }
 
     fn render_main_window(&mut self, event_loop: &ActiveEventLoop) {
+        let render_start = Instant::now();
         self.service_vcam_pipeline();
 
         let loopback_running = self.is_loopback_running();
@@ -1753,7 +2077,8 @@ impl GubCamApp {
         let vcam_freeze = self.vcam.freeze_frame;
         let vcam_privacy = self.vcam.privacy_shield;
         let cf_accept_input = self.cf_accept_input;
-        let mut wireless_adb_addr = self.wireless_adb_addr.clone();
+        let mut listen_port_input = self.listen_port_input.clone();
+        let listen_port_error = self.listen_port_error.clone();
         let mut scrcpy_text_input = self.scrcpy_text_input.clone();
         let scrcpy_screen_off = self.scrcpy_screen_off;
         let scrcpy_stay_awake = self.scrcpy_stay_awake;
@@ -1826,6 +2151,19 @@ impl GubCamApp {
             self.applied_scheme = self.m3e.scheme;
         }
 
+        // Always keep egui's registered preview texture in sync with VideoRenderer::master_view()
+        // even if set_sensor_rotation_steps() or another pass recreated master_tex earlier.
+        let cur_master_gen = renderer.master_generation();
+        if main.registered_master_gen != cur_master_gen {
+            main.egui_renderer.update_egui_texture_from_wgpu_texture(
+                &renderer.device,
+                renderer.master_view(),
+                wgpu::FilterMode::Linear,
+                main.preview_tex_id,
+            );
+            main.registered_master_gen = cur_master_gen;
+        }
+
         // Schedule next frame only when UI motion or AudioOnly VU meter requires it.
         // VCam polling runs inside about_to_wait() via service_vcam_pipeline() and must not wake UI repaints.
         if springs_active {
@@ -1874,7 +2212,6 @@ impl GubCamApp {
         let torch_enabled = self.torch_enabled;
         let zoom_ratio = self.zoom_ratio;
         let ev_comp = self.ev_comp;
-        let wb_mode = self.wb_mode;
         let show_telemetry_hud = self.show_telemetry_hud;
         let telemetry = self.telemetry.clone();
         let thermal_guard_enabled = self.thermal_guard.enabled;
@@ -1973,6 +2310,7 @@ impl GubCamApp {
             measured_fps,
             frame_count,
             listen_port,
+            listen_port_error: listen_port_error.as_deref(),
             portable,
             transport_label: &transport_label,
             status_detail: &status_detail,
@@ -1987,7 +2325,6 @@ impl GubCamApp {
             torch_enabled,
             zoom_ratio,
             ev_comp,
-            wb_mode,
             show_telemetry_hud,
             telemetry: &telemetry,
             thermal_guard_enabled,
@@ -3120,10 +3457,12 @@ impl GubCamApp {
                 root_rect,
                 m3e_ref,
                 &drawer_input,
-                &mut wireless_adb_addr,
+                &mut listen_port_input,
                 &mut scrcpy_text_input,
             );
             drawer_actions.close |= d_res.close;
+            drawer_actions.apply_listen_port |= d_res.apply_listen_port;
+            drawer_actions.reset_listen_port |= d_res.reset_listen_port;
             if d_res.set_lang.is_some() {
                 drawer_actions.set_lang = d_res.set_lang;
             }
@@ -3199,9 +3538,6 @@ impl GubCamApp {
             }
             if d_res.set_ev.is_some() {
                 drawer_actions.set_ev = d_res.set_ev;
-            }
-            if d_res.select_wb.is_some() {
-                drawer_actions.select_wb = d_res.select_wb;
             }
             if d_res.set_show_telemetry_hud.is_some() {
                 drawer_actions.set_show_telemetry_hud = d_res.set_show_telemetry_hud;
@@ -3360,6 +3696,7 @@ impl GubCamApp {
                 }
             });
         self.last_main_redraw = Instant::now();
+        self.pending_video_present = false;
         self.last_preview_rect = preview_canvas_rect;
         main.egui_state.handle_platform_output_with_event_loop(
             main.window.as_ref(),
@@ -3457,6 +3794,22 @@ impl GubCamApp {
             cmd_bufs.push(encoder.finish());
             renderer.queue.submit(cmd_bufs);
             renderer.queue.present(surface_tex);
+            let pres_now = Instant::now();
+            let ren_us = pres_now.duration_since(render_start).as_micros().min(u32::MAX as u128) as u32;
+            self.diag_ren_max_us = self.diag_ren_max_us.max(ren_us);
+            if let Some(prev_pres) = self.diag_last_present_at {
+                let pres_us = pres_now.duration_since(prev_pres).as_micros().min(u32::MAX as u128) as u32;
+                self.diag_pres_max_us = self.diag_pres_max_us.max(pres_us);
+                let hitch_thresh = if self.video_fps >= 50 { 25_000 } else { 45_000 };
+                if pres_us > hitch_thresh
+                    && has_live_frame_now
+                    && self.conn_state == ConnectionState::Streaming
+                    && self.operating_mode != OperatingMode::AudioOnly
+                {
+                    self.diag_pres_hitches = self.diag_pres_hitches.saturating_add(1);
+                }
+            }
+            self.diag_last_present_at = Some(pres_now);
             self.diag_render_presents = self.diag_render_presents.saturating_add(1);
         }
 
@@ -3693,11 +4046,16 @@ impl GubCamApp {
             let orient_changed = next_grade.rotation_steps != self.grade.rotation_steps
                 || next_grade.mirror_x != self.grade.mirror_x
                 || next_grade.mirror_y != self.grade.mirror_y;
+            let crop_changed = (next_grade.crop_offset - self.grade.crop_offset).abs() > 1e-4;
             self.grade = ColorGradeParams {
                 privacy_shield: self.grade.privacy_shield,
                 freeze_frame: self.grade.freeze_frame,
                 ..next_grade
             };
+            if crop_changed {
+                self.settings.crop_offset = self.grade.crop_offset;
+                self.settings.save(&self.config.data_dir);
+            }
             self.apply_grade_and_rerender();
             if orient_changed {
                 let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
@@ -3719,6 +4077,7 @@ impl GubCamApp {
                 privacy_shield: self.grade.privacy_shield,
                 freeze_frame: self.grade.freeze_frame,
                 aspect_mode: self.grade.aspect_mode,
+                crop_offset: self.grade.crop_offset,
                 ..ColorGradeParams::default()
             };
             self.selected_lut_preset = LutPreset::None;
@@ -3739,6 +4098,7 @@ impl GubCamApp {
         }
         if let Some(lens) = drawer_actions.select_lens {
             self.selected_lens = lens;
+            self.pending_lens_switch = true;
             let camera_id = match lens {
                 1 => "front",
                 2 => "wide",
@@ -3754,47 +4114,50 @@ impl GubCamApp {
         }
         if let Some(camera_id) = drawer_actions.select_camera_id {
             self.active_camera_id = camera_id.clone();
+            self.pending_lens_switch = true;
             if let Some(lens) = self
                 .camera_caps
                 .as_ref()
                 .and_then(|c| c.lenses.iter().find(|l| l.camera_id == camera_id))
             {
-                let req_area = u64::from(self.video_width) * u64::from(self.video_height);
-                if !lens.resolutions.is_empty()
-                    && !lens
-                        .resolutions
-                        .contains(&(self.video_width, self.video_height))
-                {
-                    if let Some(&(cw, ch)) = lens
-                        .resolutions
-                        .iter()
-                        .filter(|&&(w, h)| u64::from(w) * u64::from(h) <= req_area)
-                        .max_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
-                        .or_else(|| {
-                            lens.resolutions
-                                .iter()
-                                .max_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
-                        })
-                    {
-                        self.video_width = cw;
-                        self.video_height = ch;
-                        self.settings.video_width = cw;
-                        self.settings.video_height = ch;
+                let pref_w = self.preferred_video_width;
+                let pref_h = self.preferred_video_height;
+                let pref_fps = self.preferred_video_fps;
+                if !lens.resolutions.is_empty() {
+                    if lens.resolutions.contains(&(pref_w, pref_h)) {
+                        self.video_width = pref_w;
+                        self.video_height = pref_h;
+                    } else {
+                        let req_area = u64::from(pref_w) * u64::from(pref_h);
+                        if let Some(&(cw, ch)) = lens
+                            .resolutions
+                            .iter()
+                            .filter(|&&(w, h)| u64::from(w) * u64::from(h) <= req_area)
+                            .max_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
+                            .or_else(|| {
+                                lens.resolutions
+                                    .iter()
+                                    .max_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
+                            })
+                        {
+                            self.video_width = cw;
+                            self.video_height = ch;
+                        }
                     }
                 }
-                if !lens.fps_options.is_empty() && !lens.fps_options.contains(&self.video_fps) {
-                    if let Some(&cfps) = lens
+                if !lens.fps_options.is_empty() {
+                    if lens.fps_options.contains(&pref_fps) {
+                        self.video_fps = pref_fps;
+                    } else if let Some(&cfps) = lens
                         .fps_options
                         .iter()
-                        .filter(|&&f| f <= self.video_fps)
+                        .filter(|&&f| f <= pref_fps)
                         .max()
                         .or_else(|| lens.fps_options.iter().max())
                     {
                         self.video_fps = cfps;
-                        self.settings.video_fps = cfps;
                     }
                 }
-                self.settings.save(&self.config.data_dir);
             }
             let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
                 CameraControlCmd::SelectLens { camera_id },
@@ -3803,14 +4166,23 @@ impl GubCamApp {
         }
         if let Some((w, h, fps, br, codec)) = drawer_actions.set_stream_format {
             let codec_changed = codec != self.video_codec;
+            let res_changed = w != self.video_width || h != self.video_height;
+            let fps_changed = fps != self.video_fps;
+            if res_changed {
+                self.preferred_video_width = w;
+                self.preferred_video_height = h;
+            }
+            if fps_changed {
+                self.preferred_video_fps = fps;
+            }
             self.video_width = w;
             self.video_height = h;
             self.video_fps = fps;
             self.video_bitrate_kbps = br;
             self.video_codec = codec;
-            self.settings.video_width = w;
-            self.settings.video_height = h;
-            self.settings.video_fps = fps;
+            self.settings.video_width = self.preferred_video_width;
+            self.settings.video_height = self.preferred_video_height;
+            self.settings.video_fps = self.preferred_video_fps;
             self.settings.video_bitrate_kbps = br;
             self.settings.video_codec = codec;
             self.settings.save(&self.config.data_dir);
@@ -3833,13 +4205,11 @@ impl GubCamApp {
                     ConnectionState::Connected | ConnectionState::Streaming
                 )
             {
-                let addr = self.wireless_adb_addr.trim().to_string();
-                let wireless_addr = if addr.is_empty() { None } else { Some(addr) };
                 let scrcpy_hevc = codec == VideoCodec::Hevc && self.host_supports_hevc;
-                self.waiting_for_mode_video_config = true;
+                self.waiting_for_mode_video_config_until =
+                    Some(Instant::now() + Duration::from_millis(2500));
                 self.awaiting_mode_frame = true;
                 let _ = self.net_tx.try_send(NetCommand::ConnectScrcpyAdb {
-                    wireless_addr,
                     max_size: 1920,
                     fps: 60,
                     audio: true,
@@ -3916,19 +4286,6 @@ impl GubCamApp {
                 self.pending_ev = Some(ev);
             }
         }
-        if let Some(wb) = drawer_actions.select_wb {
-            self.wb_mode = wb;
-            let mode = match wb {
-                1 => WhiteBalanceMode::Daylight,
-                2 => WhiteBalanceMode::Incandescent,
-                3 => WhiteBalanceMode::Shade,
-                _ => WhiteBalanceMode::Auto,
-            };
-            let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
-                CameraControlCmd::SetWhiteBalance { mode },
-            ));
-            request_ui_redraw = true;
-        }
         if let Some(hud) = drawer_actions.set_show_telemetry_hud {
             self.show_telemetry_hud = hud;
             self.settings.show_telemetry_hud = hud;
@@ -3936,7 +4293,11 @@ impl GubCamApp {
             request_ui_redraw = true;
         }
         if let Some(guard) = drawer_actions.set_thermal_guard {
-            self.thermal_guard.enabled = guard;
+            if let Some(restore_cmds) = self.thermal_guard.set_enabled(guard) {
+                for cmd in restore_cmds {
+                    let _ = self.net_tx.try_send(NetCommand::SendCameraControl(cmd));
+                }
+            }
             self.settings.thermal_guard_enabled = guard;
             self.settings.save(&self.config.data_dir);
             request_ui_redraw = true;
@@ -4014,6 +4375,9 @@ impl GubCamApp {
         }
         if qr_actions.regenerate {
             self.m3e.regenerate_pairing(self.config.listen_port);
+            let _ = self
+                .net_tx
+                .try_send(NetCommand::SetQrToken(self.m3e.pairing_token.clone()));
             request_ui_redraw = true;
         }
         if qr_actions.connect_usb {
@@ -4198,11 +4562,32 @@ impl GubCamApp {
         }
 
         self.vcam_prompt_dont_show_again = vcam_prompt_dont_show_again;
-        self.wireless_adb_addr = wireless_adb_addr;
+        self.listen_port_input = listen_port_input;
         self.scrcpy_text_input = scrcpy_text_input;
         self.preview_pointer_down = preview_pointer_down;
         self.preview_pinch_center = preview_pinch_center;
         self.preview_pinch_active = preview_pinch_active;
+
+        if drawer_actions.reset_listen_port {
+            self.listen_port_input = crate::net::DEFAULT_LISTEN_PORT.to_string();
+            self.listen_port_error = None;
+            let _ = self
+                .net_tx
+                .try_send(NetCommand::ChangeListenPort(crate::net::DEFAULT_LISTEN_PORT));
+            request_ui_redraw = true;
+        } else if drawer_actions.apply_listen_port {
+            match self.listen_port_input.trim().parse::<u16>() {
+                Ok(p) if p > 0 => {
+                    self.listen_port_error = None;
+                    let _ = self.net_tx.try_send(NetCommand::ChangeListenPort(p));
+                }
+                _ => {
+                    self.listen_port_error =
+                        Some(strings(self.m3e.lang).err_invalid_port.to_string());
+                }
+            }
+            request_ui_redraw = true;
+        }
 
         if connect_usb_generic {
             let scrcpy_hevc =
@@ -4210,9 +4595,9 @@ impl GubCamApp {
             if self.operating_mode == OperatingMode::ScreenMirror {
                 self.usb_mode_sticky = true;
                 self.awaiting_mode_frame = true;
-                self.waiting_for_mode_video_config = true;
+                self.waiting_for_mode_video_config_until =
+                    Some(Instant::now() + Duration::from_millis(2500));
                 let _ = self.net_tx.try_send(NetCommand::ConnectScrcpyAdb {
-                    wireless_addr: None,
                     max_size: 1920,
                     fps: 60,
                     audio: true,
@@ -4226,12 +4611,9 @@ impl GubCamApp {
             }
         }
         if drawer_actions.connect_scrcpy_adb {
-            let addr = self.wireless_adb_addr.trim().to_string();
-            let wireless_addr = if addr.is_empty() { None } else { Some(addr) };
             let scrcpy_hevc =
                 self.video_codec == core_proto::VideoCodec::Hevc && self.host_supports_hevc;
             let _ = self.net_tx.try_send(NetCommand::ConnectScrcpyAdb {
-                wireless_addr,
                 max_size: 1920,
                 fps: 60,
                 audio: true,
@@ -4292,6 +4674,9 @@ impl GubCamApp {
 
     fn render_clean_feed(&mut self) {
         if let (Some(cf), Some(renderer)) = (&self.clean_feed, &mut self.renderer) {
+            if cf.minimized || cf.surface_config.width == 0 || cf.surface_config.height == 0 {
+                return;
+            }
             if renderer.render_clean_feed_surface(&cf.surface, &cf.surface_config) {
                 self.diag_cf_presents = self.diag_cf_presents.saturating_add(1);
             }
@@ -4370,10 +4755,14 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         self.usb_mode_sticky = true;
                         // Auto audio codec: USB -> PCM 48 kHz
                         self.use_opus_loopback = false;
+                        self.pace_cushion_ms = CAMERA_JITTER_CUSHION_USB_MS;
                     } else if update.transport.contains("TCP") {
                         self.usb_mode_sticky = false;
                         // Auto audio codec: Wi-Fi -> Opus 10 ms
                         self.use_opus_loopback = true;
+                        if self.pace_cushion_ms < 60.0 {
+                            self.pace_cushion_ms = CAMERA_JITTER_CUSHION_WIFI_INIT_MS;
+                        }
                     }
                 } else if update.state == ConnectionState::Error
                     && update.transport.contains("USB")
@@ -4410,8 +4799,9 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                                 .upsert_device(&update.device_name, &update.transport, false);
                         }
                         self.devices.remove_disconnected_real();
-                        self.waiting_for_mode_video_config = false;
+                        self.waiting_for_mode_video_config_until = None;
                         self.pre_record_stream_codec = None;
+                        self.thermal_guard.reset();
                         self.reset_perf_telemetry();
                         self.clear_live_preview();
                     }
@@ -4444,9 +4834,9 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     self.m3e.on_mode_changed(mode);
                     self.clear_live_preview();
                     self.awaiting_mode_frame = true;
-                    self.waiting_for_mode_video_config = true;
+                    self.waiting_for_mode_video_config_until =
+                        Some(Instant::now() + Duration::from_millis(2500));
                     let _ = self.net_tx.try_send(NetCommand::ConnectScrcpyAdb {
-                        wireless_addr: None,
                         max_size: 1920,
                         fps: 60,
                         audio: true,
@@ -4460,7 +4850,12 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         self.dsp_state.set_audio_only(mode == OperatingMode::AudioOnly);
                         self.clear_live_preview();
                         self.awaiting_mode_frame = mode != OperatingMode::AudioOnly;
-                        self.waiting_for_mode_video_config = mode == OperatingMode::CameraAudio;
+                        self.waiting_for_mode_video_config_until =
+                            if mode == OperatingMode::CameraAudio {
+                                Some(Instant::now() + Duration::from_millis(2500))
+                            } else {
+                                None
+                            };
                         let _ = self.net_tx.try_send(NetCommand::ConnectUsbAdb { mode });
                     } else {
                         let cam_audio_swap = matches!(
@@ -4481,6 +4876,9 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     self.m3e.on_mode_changed(mode);
                 }
                 self.dsp_state.set_audio_only(mode == OperatingMode::AudioOnly);
+                let is_scr = mode == OperatingMode::ScreenMirror;
+                self.dsp_state.set_screen_mirror(is_scr);
+                self.audio_out.set_screen_mirror_active(is_scr);
                 if prev != mode {
                     if mode == OperatingMode::ScreenMirror {
                         if let Some(renderer) = &mut self.renderer {
@@ -4519,7 +4917,8 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 sensor_rot_deg,
             } => {
                 self.last_activity_at = Instant::now();
-                self.waiting_for_mode_video_config = false;
+                self.waiting_for_mode_video_config_until = None;
+                self.reset_video_pacer();
                 self.video_codec = codec;
                 if self.operating_mode == OperatingMode::CameraAudio && width >= 320 && height >= 240
                 {
@@ -4529,9 +4928,10 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     self.video_fps = fps;
                 }
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.set_sensor_rotation_steps(((sensor_rot_deg % 360) / 90) as u32);
+                    if !renderer.has_live_frame() || self.operating_mode == OperatingMode::ScreenMirror {
+                        renderer.set_sensor_rotation_steps(((sensor_rot_deg % 360) / 90) as u32);
+                    }
                 }
-                self.last_cf_aspect = (0, 0);
                 if let Some(main) = &self.main_win {
                     if !main.minimized {
                         main.window.request_redraw();
@@ -4681,6 +5081,9 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 HotkeyAction::ToggleFreezePrivacy => {
                     let next = !(self.grade.privacy_shield && self.grade.freeze_frame);
                     self.sync_privacy_and_freeze(next, next);
+                    let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
+                        CameraControlCmd::SetPrivacyShield { enabled: next },
+                    ));
                     let s = strings(self.m3e.lang);
                     self.show_toast(if next {
                         s.lbl_vcam_privacy
@@ -4737,6 +5140,7 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     }
                 }
                 self.camera_caps = Some(caps);
+                self.camera_synced_in_session = false;
                 if let Some(main) = &self.main_win {
                     if !main.minimized {
                         main.window.request_redraw();
@@ -4744,6 +5148,21 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 }
             }
             AppEvent::CameraStateSynced(sync) => {
+                let first_sync = !self.camera_synced_in_session;
+                self.camera_synced_in_session = true;
+                let same_lens = self.active_camera_id == sync.active_camera_id;
+                let was_lens_switch = !first_sync && (self.pending_lens_switch || !same_lens);
+                self.pending_lens_switch = false;
+                if first_sync
+                    || (!was_lens_switch
+                        && (sync.width != self.video_width || sync.height != self.video_height))
+                {
+                    self.preferred_video_width = sync.width;
+                    self.preferred_video_height = sync.height;
+                }
+                if first_sync || (!was_lens_switch && sync.fps != self.video_fps) {
+                    self.preferred_video_fps = sync.fps;
+                }
                 self.active_camera_id = sync.active_camera_id;
                 self.video_width = sync.width;
                 self.video_height = sync.height;
@@ -4763,14 +5182,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 }
                 if let Some(renderer) = &mut self.renderer {
                     let is_screen = self.operating_mode == OperatingMode::ScreenMirror;
-                    renderer.set_sensor_rotation_steps(if is_screen {
-                        0
-                    } else {
-                        ((sync.sensor_rot_deg % 360) / 90) as u32
-                    });
-                    renderer.set_front_camera(sync.is_front && !is_screen);
+                    if is_screen || !renderer.has_live_frame() {
+                        renderer.set_sensor_rotation_steps(if is_screen {
+                            0
+                        } else {
+                            ((sync.sensor_rot_deg % 360) / 90) as u32
+                        });
+                        renderer.set_front_camera(sync.is_front && !is_screen);
+                    }
                 }
-                self.last_cf_aspect = (0, 0);
                 let rot_steps = ((sync.rotation_deg % 360) / 90) as u32;
                 if self.grade.rotation_steps != rot_steps
                     || self.grade.mirror_x != sync.mirror_x
@@ -4878,6 +5298,42 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 }
                 if !self.is_live_video_streaming() && self.show_telemetry_hud {
                     self.request_main_redraw_paced();
+                }
+            }
+            AppEvent::ListenPortChanged { port, error } => {
+                let s = strings(self.m3e.lang);
+                match error {
+                    None => {
+                        self.config.listen_port = port;
+                        self.listen_port_input = port.to_string();
+                        self.listen_port_error = None;
+                        self.settings.listen_port = if port == crate::net::DEFAULT_LISTEN_PORT {
+                            None
+                        } else {
+                            Some(port)
+                        };
+                        self.settings.save(&self.config.data_dir);
+                        self.m3e.regenerate_pairing(port);
+                        let _ = self
+                            .net_tx
+                            .try_send(NetCommand::SetQrToken(self.m3e.pairing_token.clone()));
+                        if !matches!(
+                            self.conn_state,
+                            ConnectionState::Connected | ConnectionState::Streaming
+                        ) {
+                            self.transport_label = format!("TCP :{port}");
+                            self.status_detail = format!("Listening on 0.0.0.0:{port}");
+                        }
+                        self.show_toast(format!("{} {port}", s.toast_port_updated));
+                    }
+                    Some(err) => {
+                        self.listen_port_error = Some(format!("{} {err}", s.err_port_bind));
+                    }
+                }
+                if let Some(main) = &self.main_win {
+                    if !main.minimized {
+                        main.window.request_redraw();
+                    }
                 }
             }
             AppEvent::ClockSyncUpdated { rtt_ms, offset_us: _ } => {
@@ -5096,8 +5552,9 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         {
                             main.minimized = true;
                         } else {
-                            let was_minimized = main.minimized;
+                            let was_minimized = main.minimized || self.main_window_hidden;
                             main.minimized = false;
+                            self.main_window_hidden = false;
                             main.surface_config.width = new_size.width;
                             main.surface_config.height = new_size.height;
                             if was_minimized {
@@ -5118,9 +5575,12 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         let sz = main.window.inner_size();
                         if sz.width > 0
                             && sz.height > 0
-                            && (main.minimized || self.restore_settle_remaining > 0)
+                            && (main.minimized
+                                || self.main_window_hidden
+                                || self.restore_settle_remaining > 0)
                         {
                             main.minimized = false;
+                            self.main_window_hidden = false;
                             main.surface_config.width = sz.width;
                             main.surface_config.height = sz.height;
                             refresh_frameless_window_frame(&main.window);
@@ -5188,18 +5648,32 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     }
                 }
                 WindowEvent::RedrawRequested => {
-                    // During active window dragging or rapid events, strictly pace Main Window redraws to ~60 FPS.
+                    // During active window dragging or rapid UI events without a fresh video frame,
+                    // pace UI-only redraws to ~60 FPS; never throttle freshly paced video frames.
+                    let now_tick = Instant::now();
+                    if self
+                        .next_video_present_at
+                        .is_some_and(|due| now_tick + Duration::from_micros(500) >= due)
+                    {
+                        self.process_pending_frame();
+                    }
                     let elapsed = self.last_main_redraw.elapsed();
-                    if !self.main_force_redraw && elapsed < Duration::from_millis(14) {
+                    if !self.main_force_redraw
+                        && !self.pending_video_present
+                        && elapsed < Duration::from_millis(14)
+                    {
                         let due = self.last_main_redraw + Duration::from_millis(16);
                         self.egui_repaint_at =
                             Some(self.egui_repaint_at.map_or(due, |cur| cur.min(due)));
                         return;
                     }
                     let dragging = self.last_moved_at.elapsed() < Duration::from_millis(120);
-                    if !dragging || self.main_force_redraw || elapsed >= Duration::from_millis(33) {
+                    if !dragging
+                        || self.main_force_redraw
+                        || self.pending_video_present
+                        || elapsed >= Duration::from_millis(33)
+                    {
                         self.main_force_redraw = false;
-                        self.process_pending_frame();
                         self.render_main_window(event_loop);
                     }
                 }
@@ -5220,7 +5694,13 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 }
                 WindowEvent::Resized(new_size) => {
                     if let (Some(cf), Some(renderer)) = (&mut self.clean_feed, &self.renderer) {
-                        if new_size.width > 0 && new_size.height > 0 {
+                        if new_size.width == 0
+                            || new_size.height == 0
+                            || cf.window.is_minimized() == Some(true)
+                        {
+                            cf.minimized = true;
+                        } else {
+                            cf.minimized = false;
                             cf.surface_config.width = new_size.width;
                             cf.surface_config.height = new_size.height;
                             cf.surface.configure(&renderer.device, &cf.surface_config);
@@ -5444,10 +5924,21 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self
+            .next_video_present_at
+            .is_some_and(|due| now + Duration::from_micros(500) >= due)
+            || (self.next_video_present_at.is_none() && self.frame_slot.len() > 0)
+        {
+            self.process_pending_frame();
+        }
+
         let main_visible = self
             .main_win
             .as_ref()
             .is_some_and(|m| !m.minimized && !self.main_window_hidden);
+        if !main_visible {
+            self.pending_video_present = false;
+        }
         let has_in_flight = self
             .renderer
             .as_ref()
@@ -5638,7 +6129,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
             }
         }
 
-        if request_main_redraw {
+        if let Some(due) = self.next_video_present_at {
+            next_wakeup = Some(next_wakeup.map_or(due, |cur| cur.min(due)));
+        }
+
+        if self.pending_video_present && main_visible {
+            if let Some(main) = &self.main_win {
+                main.window.request_redraw();
+            }
+        } else if request_main_redraw {
             let min_due = self.last_main_redraw + Duration::from_millis(15);
             if now >= min_due {
                 if let Some(main) = &self.main_win {

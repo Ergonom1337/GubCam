@@ -35,7 +35,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $ringPath = ""
 
 # Read existing registration metadata from HKLM:\SOFTWARE\GubCam\VCam
@@ -52,12 +52,14 @@ if (Test-Path -Path $RegSubkey) {
 # Fallback DLL lookup if registry entry was missing or empty
 if ([string]::IsNullOrWhiteSpace($DllPath)) {
     $candidates = @(
+        (Join-Path $PSScriptRoot "..\windows_vcam.dll"),
+        (Join-Path $repoRoot "windows_vcam.dll"),
         (Join-Path $repoRoot "dist\windows\windows_vcam.dll"),
         (Join-Path $repoRoot "build\target\release\windows_vcam.dll"),
         (Join-Path $repoRoot "build\target\debug\windows_vcam.dll")
     )
     foreach ($candidate in $candidates) {
-        if (Test-Path -Path $candidate -PathType Leaf) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             $DllPath = $candidate
             break
         }
@@ -65,7 +67,12 @@ if ([string]::IsNullOrWhiteSpace($DllPath)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($ringPath)) {
-    $ringPath = Join-Path $repoRoot ".local_env\ipc\vcam_ring.shm"
+    $sysRing = Join-Path $env:ProgramData "GubCam\ipc\vcam_ring.shm"
+    if (Test-Path -LiteralPath $sysRing -PathType Leaf) {
+        $ringPath = $sysRing
+    } else {
+        $ringPath = Join-Path $repoRoot ".local_env\ipc\vcam_ring.shm"
+    }
 }
 
 if (-not $Force) {
@@ -76,11 +83,11 @@ if (-not $Force) {
     }
 }
 
-# Unregister COM DLL via regsvr32 if present
-if (-not [string]::IsNullOrWhiteSpace($DllPath) -and (Test-Path -Path $DllPath -PathType Leaf)) {
+# Unregister COM DLL via regsvr32 synchronously (GUI binary: PowerShell & does not wait or set $LASTEXITCODE)
+if (-not [string]::IsNullOrWhiteSpace($DllPath) -and (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
     Write-Host "Unregistering COM server via regsvr32.exe /u /s: $DllPath" -ForegroundColor Cyan
-    & regsvr32.exe /u /s "$DllPath"
-    $regExit = $LASTEXITCODE
+    $regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$DllPath`"") -Wait -PassThru
+    $regExit = $regProc.ExitCode
     if ($regExit -ne 0) {
         Write-Host "[WARN] regsvr32.exe /u exited with code $regExit; continuing registry cleanup." -ForegroundColor Yellow
     }
@@ -121,10 +128,10 @@ if (Test-Path -Path $RootRegKey) {
 }
 
 # Remove shared-memory ring file (non-fatal if another app or FrameServer still holds it open)
-if (-not [string]::IsNullOrWhiteSpace($ringPath) -and (Test-Path -Path $ringPath -PathType Leaf)) {
+if (-not [string]::IsNullOrWhiteSpace($ringPath) -and (Test-Path -LiteralPath $ringPath -PathType Leaf)) {
     Write-Host "Removing shared-memory ring file: $ringPath" -ForegroundColor Cyan
     try {
-        Remove-Item -Path $ringPath -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $ringPath -Force -ErrorAction Stop
     } catch {
         Write-Host "[WARN] Could not remove ${ringPath} (still in use): $_" -ForegroundColor Yellow
     }

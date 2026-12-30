@@ -12,6 +12,7 @@ pub const MSG_VIDEO_FEEDBACK: u16 = 0x0210;
 pub const VIDEO_FRAME_FLAG_IDR: u16 = 0x0001;
 pub const VIDEO_FRAME_FLAG_MIRROR_X: u16 = 0x0002;
 pub const VIDEO_FRAME_FLAG_MIRROR_Y: u16 = 0x0004;
+pub const VIDEO_FRAME_FLAG_FRONT_CAM: u16 = 0x0008;
 
 pub const VIDEO_CONFIG_HEADER_LEN: usize = 12;
 pub const VIDEO_FRAME_HEADER_LEN: usize = 24;

@@ -89,10 +89,13 @@ class GubCamAccessibilityService : AccessibilityService() {
         val pointerId = bb.long
         if (pointerId != -1L) return // Basic single-finger fallback
         val (w, h) = screenDims()
-        val nx = bb.float.coerceIn(0f, 1f)
-        val ny = bb.float.coerceIn(0f, 1f)
-        val x = nx * w
-        val y = ny * h
+        val rawNx = bb.float
+        val rawNy = bb.float
+        if (!rawNx.isFinite() || !rawNy.isFinite()) return
+        val nx = rawNx.coerceIn(0f, 1f)
+        val ny = rawNy.coerceIn(0f, 1f)
+        val x = (nx * w).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+        val y = (ny * h).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
 
         when (action) {
             0 -> { // Down
@@ -176,15 +179,18 @@ class GubCamAccessibilityService : AccessibilityService() {
     private fun handleScroll(payload: ByteArray) {
         if (payload.size < 20) return
         val nowMs = System.currentTimeMillis()
-        // Coalesce rapid wheel ticks so a new gesture never cancels an in-flight swipe
-        // (which Android interprets as a tiny DOWN+UP tap!).
-        if (nowMs - lastScrollGestureAtMs < 150L) return
+        // Coalesce rapid wheel ticks (> 160ms gesture duration) so a new gesture never cancels
+        // an in-flight swipe (which Android interprets as a tiny DOWN+UP tap!).
+        if (nowMs - lastScrollGestureAtMs < 210L) return
 
         val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-        val nx = bb.float.coerceIn(0.15f, 0.85f)
-        val ny = bb.float.coerceIn(0.18f, 0.82f)
+        val rawNx = bb.float
+        val rawNy = bb.float
         val hscroll = bb.float
         val vscroll = bb.float
+        if (!rawNx.isFinite() || !rawNy.isFinite() || !hscroll.isFinite() || !vscroll.isFinite()) return
+        val nx = rawNx.coerceIn(0.15f, 0.85f)
+        val ny = rawNy.coerceIn(0.18f, 0.82f)
         if (abs(hscroll) < 0.01f && abs(vscroll) < 0.01f) return
         val (w, h) = screenDims()
 
@@ -221,6 +227,10 @@ class GubCamAccessibilityService : AccessibilityService() {
 
     private fun getEditableText(node: AccessibilityNodeInfo): String {
         node.refresh()
+        if (node.isPassword) {
+            // Never read masked bullets (••••) back into ACTION_SET_TEXT; only edit our own tracked value.
+            return lastInjectedText
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
             return ""
         }
@@ -251,15 +261,17 @@ class GubCamAccessibilityService : AccessibilityService() {
         }
 
         // Custom EditTexts (Telegram, Chrome, Compose, Search bars) often expose placeholder text
-        // via node.text while keeping isShowingHintText=false and selection at (0,0) or (-1,-1).
-        if (node.textSelectionStart <= 0 && node.textSelectionEnd <= 0) {
+        // via node.text while keeping selection unset (-1, -1). Do NOT wipe real text when cursor
+        // is explicitly placed at position 0 (0, 0).
+        if (node.textSelectionStart < 0 && node.textSelectionEnd < 0) {
             return ""
         }
 
         return txt
     }
 
-    private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, value: String) {
+    private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, value: String, cursorPos: Int = value.length) {
+        val clampedCursor = cursorPos.coerceIn(0, value.length)
         val args = Bundle().apply {
             putCharSequence(
                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
@@ -268,8 +280,8 @@ class GubCamAccessibilityService : AccessibilityService() {
         }
         node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         val selArgs = Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, value.length)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, value.length)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, clampedCursor)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, clampedCursor)
         }
         node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
         lastInjectedText = value
@@ -292,7 +304,25 @@ class GubCamAccessibilityService : AccessibilityService() {
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
                 val cur = getEditableText(focused)
                 if (cur.isEmpty()) return
-                setNodeTextAndCursor(focused, cur.dropLast(1))
+                val selStart = focused.textSelectionStart
+                val selEnd = focused.textSelectionEnd
+                if (!focused.isPassword && selStart in 0..cur.length && selEnd in 0..cur.length) {
+                    val start = minOf(selStart, selEnd)
+                    val end = maxOf(selStart, selEnd)
+                    if (end > start) {
+                        val updated = cur.removeRange(start, end)
+                        setNodeTextAndCursor(focused, updated, start)
+                    } else if (start > 0) {
+                        val cp = Character.codePointBefore(cur, start)
+                        val delStart = (start - Character.charCount(cp)).coerceAtLeast(0)
+                        val updated = cur.removeRange(delStart, start)
+                        setNodeTextAndCursor(focused, updated, delStart)
+                    }
+                } else {
+                    val cp = Character.codePointBefore(cur, cur.length)
+                    val delStart = (cur.length - Character.charCount(cp)).coerceAtLeast(0)
+                    setNodeTextAndCursor(focused, cur.substring(0, delStart), delStart)
+                }
             }
         }
     }
@@ -305,7 +335,16 @@ class GubCamAccessibilityService : AccessibilityService() {
         val text = String(payload, 2, len, Charsets.UTF_8)
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
         val existing = getEditableText(focused)
-        setNodeTextAndCursor(focused, existing + text)
+        val selStart = focused.textSelectionStart
+        val selEnd = focused.textSelectionEnd
+        if (!focused.isPassword && existing.isNotEmpty() && selStart in 0..existing.length && selEnd in 0..existing.length) {
+            val start = minOf(selStart, selEnd)
+            val end = maxOf(selStart, selEnd)
+            val updated = existing.substring(0, start) + text + existing.substring(end)
+            setNodeTextAndCursor(focused, updated, start + text.length)
+        } else {
+            setNodeTextAndCursor(focused, existing + text, existing.length + text.length)
+        }
     }
 
     private fun rotateDeviceOrientation() {
@@ -313,7 +352,7 @@ class GubCamAccessibilityService : AccessibilityService() {
             try {
                 Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
                 val cur = Settings.System.getInt(contentResolver, Settings.System.USER_ROTATION, 0)
-                val next = (cur + 1) % 4
+                val next = if (cur == 0 || cur == 2) 1 else 0
                 Settings.System.putInt(contentResolver, Settings.System.USER_ROTATION, next)
             } catch (_: Throwable) {}
         } else {
@@ -342,9 +381,9 @@ class GubCamAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatchSafe(path: Path, durationMs: Long) {
-        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
         try {
+            val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
             dispatchGesture(gesture, null, null)
         } catch (_: Throwable) {}
     }

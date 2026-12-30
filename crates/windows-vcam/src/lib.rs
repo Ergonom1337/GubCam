@@ -555,6 +555,31 @@ mod tests {
             let sample1 = request_and_receive_sample(&stream);
             drop(sample1);
 
+            // 1b. Mid-frame Pause during pacing sleep must NOT kill the pacer worker thread.
+            unsafe {
+                stream.RequestSample(None).expect("RequestSample mid-frame");
+                source.Pause().expect("Pause mid-frame");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(55));
+            unsafe {
+                stream2
+                    .SetStreamState(MF_STREAM_STATE_RUNNING)
+                    .expect("SetStreamState RUNNING after mid-frame Pause");
+            }
+            let mid_sample = {
+                let mut found = None;
+                for _ in 0..8 {
+                    let ev = unsafe { stream.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
+                        .expect("GetEvent after mid-frame Pause/Resume");
+                    if unsafe { ev.GetType().expect("GetType") } == MEMediaSample.0 as u32 {
+                        found = Some(ev);
+                        break;
+                    }
+                }
+                found.expect("expected MEMediaSample after mid-frame Pause/Resume")
+            };
+            drop(mid_sample);
+
             // 2. Restart with a different format (1280x720@30 = media type index 1) must NOT deadlock
             //    and must update the stream's CurrentMediaType and emit MEUpdatedStream.
             unsafe {
@@ -815,6 +840,30 @@ mod tests {
         assert_eq!(out[mid_row + 320], 180, "Center Y must match portrait source");
         assert_eq!(out[mid_uv_row + 320], 100, "Center U must match portrait source");
         assert_eq!(out[mid_uv_row + 321], 160, "Center V must match portrait source");
+
+        drop(consumer);
+        drop(producer);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shm_portrait_1440x2560_and_2160x3840_roundtrip() {
+        let path = unique_temp_ring("portrait_4k");
+        let mut producer = VCamRingProducer::open_or_create(&path).expect("create producer");
+        let consumer = VCamRingConsumer::open_or_create(&path).expect("open consumer");
+
+        for (w, h) in [(1440u32, 2560u32), (2160u32, 3840u32)] {
+            let y_src = vec![120u8; (w * h) as usize];
+            let uv_src = vec![128u8; (w * h / 2) as usize];
+            producer
+                .write_nv12_frame(w, h, &y_src, w, &uv_src, w, 2000)
+                .expect("write portrait high-res frame");
+            let mut out = vec![0u8; (w * h * 3 / 2) as usize];
+            let (seq, _, live) = consumer.read_latest_nv12_into(w, h, &mut out);
+            assert!(seq > 0 && live);
+            assert_eq!(out[0], 120);
+            assert_eq!(out[(w * h - 1) as usize], 120);
+        }
 
         drop(consumer);
         drop(producer);

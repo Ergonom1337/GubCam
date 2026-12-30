@@ -17,6 +17,14 @@ object NativeBridge {
     external fun connectWifi(host: String, port: Int, deviceName: String): Boolean
 
     @JvmStatic
+    external fun connectWifiWithToken(
+        host: String,
+        port: Int,
+        deviceName: String,
+        authToken: String,
+    ): Boolean
+
+    @JvmStatic
     external fun startUsbListener(deviceName: String): Boolean
 
     @JvmStatic

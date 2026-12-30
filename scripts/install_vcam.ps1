@@ -40,7 +40,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 
 # Locate windows_vcam.dll
 if ([string]::IsNullOrWhiteSpace($DllPath)) {
@@ -51,14 +51,14 @@ if ([string]::IsNullOrWhiteSpace($DllPath)) {
         (Join-Path $repoRoot "build\target\debug\windows_vcam.dll")
     )
     foreach ($candidate in $candidates) {
-        if (Test-Path -Path $candidate -PathType Leaf) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             $DllPath = $candidate
             break
         }
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($DllPath) -or -not (Test-Path -Path $DllPath -PathType Leaf)) {
+if ([string]::IsNullOrWhiteSpace($DllPath) -or -not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
     Write-Host "[ERROR] Could not locate windows_vcam.dll." -ForegroundColor Red
     Write-Host "Checked:" -ForegroundColor Yellow
     Write-Host "  - dist\windows\windows_vcam.dll" -ForegroundColor Yellow
@@ -68,7 +68,7 @@ if ([string]::IsNullOrWhiteSpace($DllPath) -or -not (Test-Path -Path $DllPath -P
     exit 1
 }
 
-$resolvedDll = (Resolve-Path -Path $DllPath).Path
+$resolvedDll = (Resolve-Path -LiteralPath $DllPath).Path
 Write-Host "Using DLL: $resolvedDll" -ForegroundColor Cyan
 
 # Warn if DLL is located inside a user profile directory where Session 0 LOCAL SERVICE may lack traverse rights
@@ -85,10 +85,10 @@ if ($SystemData) {
     $ipcDir = Join-Path $repoRoot ".local_env\ipc"
 }
 
-if (-not (Test-Path -Path $ipcDir -PathType Container)) {
+if (-not (Test-Path -LiteralPath $ipcDir -PathType Container)) {
     New-Item -Path $ipcDir -ItemType Directory -Force | Out-Null
 }
-$resolvedIpcDir = (Resolve-Path -Path $ipcDir).Path
+$resolvedIpcDir = (Resolve-Path -LiteralPath $ipcDir).Path
 $ringPath = Join-Path $resolvedIpcDir "vcam_ring.shm"
 
 Write-Host "Preparing shared IPC ring: $ringPath ($RingTotalBytes bytes) ..." -ForegroundColor Cyan
@@ -115,8 +115,12 @@ if ($LASTEXITCODE -ne 0) {
 
 if ($SystemData) {
     $parentDataDir = Join-Path $env:ProgramData "GubCam"
-    if (Test-Path -Path $parentDataDir -PathType Container) {
+    if (Test-Path -LiteralPath $parentDataDir -PathType Container) {
         & icacls.exe "$parentDataDir" /grant "*S-1-5-19:(RX)" "*S-1-15-2-1:(RX)" | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[ERROR] icacls failed on $parentDataDir (exit code $LASTEXITCODE)." -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
     }
 }
 
@@ -141,10 +145,10 @@ if (-not (Test-Path -Path $RegSubkey)) {
 New-ItemProperty -Path $RegSubkey -Name "RingPath" -Value $ringPath -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $RegSubkey -Name "DllPath" -Value $resolvedDll -PropertyType String -Force | Out-Null
 
-# Register COM DLL via regsvr32
+# Register COM DLL via regsvr32 synchronously (GUI binary: PowerShell & does not wait or set $LASTEXITCODE)
 Write-Host "Registering COM server via regsvr32.exe /s ..." -ForegroundColor Cyan
-& regsvr32.exe /s "$resolvedDll"
-$regExit = $LASTEXITCODE
+$regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$resolvedDll`"") -Wait -PassThru
+$regExit = $regProc.ExitCode
 if ($regExit -ne 0) {
     Write-Host "[ERROR] regsvr32.exe failed with exit code $regExit." -ForegroundColor Red
     exit $regExit

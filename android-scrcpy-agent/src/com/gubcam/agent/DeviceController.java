@@ -16,6 +16,7 @@ final class DeviceController {
     private static final String SHELL_PKG = "com.android.shell";
 
     private volatile boolean screenOffActive = false;
+    private volatile String prevStayAwakeValue = null;
     private volatile long lastClipboardHash = 0L;
     private volatile long clipboardSeq = 1L;
     private InputInjector injector;
@@ -43,6 +44,49 @@ final class DeviceController {
         }
     }
 
+    private static volatile Class<?> cachedDisplayControlClass;
+    private static volatile boolean displayControlAttempted = false;
+
+    private static String unwrapThrowable(Throwable t) {
+        Throwable cause = (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null)
+                ? t.getCause()
+                : t;
+        return cause.toString();
+    }
+
+    private static synchronized Class<?> loadDisplayControlClass() {
+        if (displayControlAttempted) {
+            return cachedDisplayControlClass;
+        }
+        displayControlAttempted = true;
+        try {
+            Class<?> clf = Class.forName("com.android.internal.os.ClassLoaderFactory");
+            Method createCl = clf.getDeclaredMethod(
+                    "createClassLoader",
+                    String.class, String.class, String.class,
+                    ClassLoader.class, int.class, boolean.class, String.class);
+            createCl.setAccessible(true);
+            ClassLoader servicesCl = (ClassLoader) createCl.invoke(
+                    null,
+                    "/system/framework/services.jar",
+                    null,
+                    null,
+                    ClassLoader.getSystemClassLoader(),
+                    0,
+                    true,
+                    null);
+            Class<?> dc = servicesCl.loadClass("com.android.server.display.DisplayControl");
+            // Android 14+ stores DisplayControl native methods inside libandroid_servers.so.
+            Method loadMethod = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+            loadMethod.setAccessible(true);
+            loadMethod.invoke(Runtime.getRuntime(), dc, "android_servers");
+            cachedDisplayControlClass = dc;
+        } catch (Throwable t) {
+            System.err.println("[gubcam-agent] DisplayControl services.jar load failed: " + unwrapThrowable(t));
+        }
+        return cachedDisplayControlClass;
+    }
+
     void setScreenPowerMode(boolean off) {
         try {
             IBinder displayToken = getInternalDisplayToken();
@@ -52,12 +96,27 @@ final class DeviceController {
             setMode.invoke(null, displayToken, off ? POWER_MODE_OFF : POWER_MODE_NORMAL);
             screenOffActive = off;
         } catch (Throwable t) {
-            System.err.println("[gubcam-agent] setDisplayPowerMode failed: " + t.getMessage());
+            System.err.println("[gubcam-agent] setDisplayPowerMode failed: " + unwrapThrowable(t));
         }
     }
 
     private IBinder getInternalDisplayToken() {
-        // Android 14+: DisplayControl.getPhysicalDisplayTokens()
+        // Android 14+ (API 34+): load DisplayControl from /system/framework/services.jar + libandroid_servers.so.
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            Class<?> dc = loadDisplayControlClass();
+            if (dc != null) {
+                try {
+                    long[] ids = (long[]) dc.getMethod("getPhysicalDisplayIds").invoke(null);
+                    if (ids != null && ids.length > 0) {
+                        return (IBinder) dc.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+                    }
+                } catch (Throwable t) {
+                    System.err.println("[gubcam-agent] DisplayControl token query failed: " + unwrapThrowable(t));
+                }
+            }
+        }
+
+        // Direct classpath DisplayControl fallback
         try {
             Class<?> dc = Class.forName("com.android.server.display.DisplayControl");
             long[] ids = (long[]) dc.getMethod("getPhysicalDisplayIds").invoke(null);
@@ -66,9 +125,15 @@ final class DeviceController {
             }
         } catch (Throwable ignored) {}
 
-        // Android 11-13: SurfaceControl.getInternalDisplayToken()
+        // Android 11-13: SurfaceControl.getPhysicalDisplayIds()/getPhysicalDisplayToken() or getInternalDisplayToken()
         try {
             Class<?> sc = Class.forName("android.view.SurfaceControl");
+            try {
+                long[] ids = (long[]) sc.getMethod("getPhysicalDisplayIds").invoke(null);
+                if (ids != null && ids.length > 0) {
+                    return (IBinder) sc.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+                }
+            } catch (Throwable ignored) {}
             return (IBinder) sc.getMethod("getInternalDisplayToken").invoke(null);
         } catch (Throwable ignored) {}
         return null;
@@ -76,11 +141,44 @@ final class DeviceController {
 
     void setStayAwake(boolean enabled) {
         try {
+            if (enabled && prevStayAwakeValue == null) {
+                prevStayAwakeValue = runSettingsCommand("get", "global", "stay_on_while_plugged_in");
+                if (prevStayAwakeValue == null || prevStayAwakeValue.isEmpty() || "null".equals(prevStayAwakeValue)) {
+                    prevStayAwakeValue = "0";
+                }
+            }
             // 7 = BATTERY_PLUGGED_AC | USB | WIRELESS
-            String val = enabled ? "7" : "0";
-            Runtime.getRuntime().exec(new String[]{"settings", "put", "global", "stay_on_while_plugged_in", val});
+            String val = enabled ? "7" : (prevStayAwakeValue != null ? prevStayAwakeValue : "0");
+            runSettingsCommand("put", "global", "stay_on_while_plugged_in", val);
+            if (!enabled) {
+                prevStayAwakeValue = null;
+            }
         } catch (Throwable t) {
             System.err.println("[gubcam-agent] setStayAwake failed: " + t.getMessage());
+        }
+    }
+
+    private String runSettingsCommand(String... args) {
+        Process p = null;
+        try {
+            String[] cmd = new String[args.length + 1];
+            cmd[0] = "settings";
+            System.arraycopy(args, 0, cmd, 1, args.length);
+            p = Runtime.getRuntime().exec(cmd);
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            String line = br.readLine();
+            br.close();
+            p.getErrorStream().close();
+            p.getOutputStream().close();
+            p.waitFor();
+            return line != null ? line.trim() : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -109,7 +207,18 @@ final class DeviceController {
             Object wm = getBinderService("window", "android.view.IWindowManager$Stub");
             if (wm != null) {
                 int current = (int) wm.getClass().getMethod("getDefaultDisplayRotation").invoke(wm);
-                int next = (current + 1) % 4;
+                int next = (current == 0 || current == 2) ? 1 : 0;
+                // Android 14+ (API 34+): freezeDisplayRotation(int, int, String) or freezeRotation(int, String)
+                try {
+                    wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class, String.class)
+                            .invoke(wm, 0, next, "gubcam");
+                    return;
+                } catch (NoSuchMethodException ignored) {}
+                try {
+                    wm.getClass().getMethod("freezeRotation", int.class, String.class)
+                            .invoke(wm, next, "gubcam");
+                    return;
+                } catch (NoSuchMethodException ignored) {}
                 wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, next);
             }
         } catch (Throwable t) {
@@ -197,6 +306,9 @@ final class DeviceController {
     void cleanup() {
         if (screenOffActive) {
             setScreenPowerMode(false);
+        }
+        if (prevStayAwakeValue != null) {
+            setStayAwake(false);
         }
     }
 }

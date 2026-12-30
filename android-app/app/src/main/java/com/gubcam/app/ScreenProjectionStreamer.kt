@@ -24,31 +24,55 @@ import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-App Wi-Fi Screen Mirror fallback (Mode 3B):
- * `MediaProjection` -> `VirtualDisplay` -> hardware `MediaCodec` H.264 -> zero-copy
- * `NativeBridge.sendVideoFrameDirect`, plus optional `AudioPlaybackCapture` (Android 10+).
+ * `MediaProjection` -> `VirtualDisplay` -> hardware `MediaCodec` H.264/HEVC -> non-blocking
+ * pooled TX queue -> zero-copy `NativeBridge.sendVideoFrameDirect`, plus optional
+ * `AudioPlaybackCapture` (Android 10+).
  */
 class ScreenProjectionStreamer(
     private val context: Context,
     private val projection: MediaProjection,
     private val maxSize: Int = 1280,
-    private val fps: Int = 30,
+    private val fps: Int = 60,
     private val bitrateBps: Int = 6_000_000,
     @Volatile private var useHevc: Boolean = false,
     private val onStopped: () -> Unit = {},
 ) {
+    private class TxPacket(val buf: ByteBuffer) {
+        var len: Int = 0
+        var ptsUs: Long = 0L
+        var captureUs: Long = 0L
+        var isIdr: Boolean = false
+    }
+
     private val running = AtomicBoolean(false)
     private val reconfiguring = AtomicBoolean(false)
     private val stoppedCallbackFired = AtomicBoolean(false)
+    @Volatile
+    private var reconfThread: Thread? = null
+    @Volatile
+    private var pendingResize: Triple<Int, Int, Int>? = null
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoThread: Thread? = null
+    private var txThread: Thread? = null
     private var audioThread: Thread? = null
     private var audioRecord: AudioRecord? = null
+    private val pendingTxQueue = ArrayBlockingQueue<TxPacket>(8)
+    private val freeTxPool = ArrayBlockingQueue<TxPacket>(10)
+    private val txDropUntilIdr = AtomicBoolean(false)
+    private val txConfigInvalidated = AtomicBoolean(false)
+    private val diagTxMaxUs = AtomicLong(0L)
+    private val diagTxDrops = AtomicInteger(0)
+    private val diagTxQMax = AtomicInteger(0)
     private var displayManager: DisplayManager? = null
     private val displayHandler = Handler(Looper.getMainLooper())
     private var screenReceiverRegistered = false
@@ -123,8 +147,9 @@ class ScreenProjectionStreamer(
         val dpi = metrics.densityDpi.coerceAtLeast(120)
         val maxDim = maxOf(srcW, srcH)
         val scale = if (maxDim > maxSize) maxSize.toDouble() / maxDim.toDouble() else 1.0
-        val ew = ((srcW * scale).toInt() and 1.inv()).coerceAtLeast(16)
-        val eh = ((srcH * scale).toInt() and 1.inv()).coerceAtLeast(16)
+        // Align to multiples of 16 for universal HW AVC/HEVC encoder compatibility (e.g. 1080x2340).
+        val ew = ((srcW * scale).toInt() and 15.inv()).coerceAtLeast(16)
+        val eh = ((srcH * scale).toInt() and 15.inv()).coerceAtLeast(16)
         return Triple(ew, eh, dpi)
     }
 
@@ -215,6 +240,8 @@ class ScreenProjectionStreamer(
                         } catch (_: Throwable) {
                             false
                         }
+                    val targetFps = if (fps <= 45) 30 else 60
+                    val repeatAfterUs = 1_000_000L / targetFps
                     val tiers = listOf("optimal", "compat", "minimal")
                     for (tier in tiers) {
                         var surf: Surface? = null
@@ -225,22 +252,25 @@ class ScreenProjectionStreamer(
                                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                                 )
                                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
                                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                                 if (tier == "optimal") {
                                     setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                    setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                        setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, targetFps.toFloat())
                                     }
                                     if (supportsLowLatency) {
                                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                                     }
-                                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatAfterUs)
                                 } else if (tier == "compat") {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                        setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, targetFps.toFloat())
                                     }
-                                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatAfterUs)
                                 }
                                 // "minimal": required keys only
                             }
@@ -248,7 +278,7 @@ class ScreenProjectionStreamer(
                             surf = enc.createInputSurface()
                             GubCamLogger.i(
                                 "ScreenProjectionStreamer",
-                                "Configured encoder ${enc.name} ($mime, tier=$tier, ${ew}x${eh}@$fps, lowLatency=$supportsLowLatency)",
+                                "Configured encoder ${enc.name} ($mime, tier=$tier, ${ew}x${eh}@$targetFps, lowLatency=$supportsLowLatency)",
                             )
                             return Triple(enc, surf, isHevcMime)
                         } catch (t: Throwable) {
@@ -299,32 +329,161 @@ class ScreenProjectionStreamer(
             vd.surface = surface
         }
         enc.start()
+        drainPendingTxQueue()
+        txDropUntilIdr.set(false)
+        txConfigInvalidated.set(false)
+        txThread = Thread({ txLoop(enc) }, "gubcam-mp-net-tx").apply { start() }
         videoThread = Thread({ drainVideoLoop(enc, ew, eh) }, "gubcam-mp-video").apply { start() }
     }
 
-    private fun recreateVideoPipeline(ew: Int, eh: Int, dpi: Int) {
-        if (!running.get() || !reconfiguring.compareAndSet(false, true)) return
-        Thread({
+    private fun drainPendingTxQueue() {
+        while (true) {
+            val pkt = pendingTxQueue.poll() ?: break
+            if (freeTxPool.size < 10) freeTxPool.offer(pkt)
+        }
+    }
+
+    private fun txLoop(enc: MediaCodec) {
+        while (running.get() && codec === enc) {
+            val pkt = try {
+                pendingTxQueue.poll(50L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            } ?: continue
             try {
-                val oldThread = videoThread
-                val oldCodec = codec
-                val oldSurface = inputSurface
-                codec = null
-                inputSurface = null
-                virtualDisplay?.surface = null
-                try { oldCodec?.signalEndOfInputStream() } catch (_: Throwable) {}
-                try { oldCodec?.stop() } catch (_: Throwable) {}
-                try { oldThread?.join(400) } catch (_: Throwable) {}
-                try { oldCodec?.release() } catch (_: Throwable) {}
-                try { oldSurface?.release() } catch (_: Throwable) {}
-                if (running.get()) {
-                    startVideoPipeline(ew, eh, dpi)
+                if (!running.get() || codec !== enc) break
+                val t0 = System.nanoTime()
+                val sent = NativeBridge.sendVideoFrameDirect(
+                    pkt.buf,
+                    0,
+                    pkt.len,
+                    pkt.ptsUs,
+                    pkt.captureUs,
+                    0,
+                    0,
+                    pkt.isIdr,
+                )
+                val txUs = (System.nanoTime() - t0) / 1_000L
+                var curMax = diagTxMaxUs.get()
+                while (txUs > curMax && !diagTxMaxUs.compareAndSet(curMax, txUs)) {
+                    curMax = diagTxMaxUs.get()
+                }
+                if (!sent) {
+                    txConfigInvalidated.set(true)
+                    drainPendingTxQueue()
+                }
+            } finally {
+                if (freeTxPool.size < 10) {
+                    freeTxPool.offer(pkt)
+                }
+            }
+        }
+    }
+
+    private fun enqueueEncodedFrame(
+        outBuf: ByteBuffer,
+        offset: Int,
+        len: Int,
+        ptsUs: Long,
+        captureUs: Long,
+        isIdr: Boolean,
+        enc: MediaCodec,
+    ): Boolean {
+        if (txDropUntilIdr.get()) {
+            if (!isIdr) return false
+            txDropUntilIdr.set(false)
+        }
+        var pkt = freeTxPool.poll()
+        if (pkt == null || pkt.buf.capacity() < len) {
+            pkt = TxPacket(ByteBuffer.allocateDirect(maxOf(len, 131_072)))
+        }
+        val prevPos = outBuf.position()
+        val prevLimit = outBuf.limit()
+        outBuf.position(offset)
+        outBuf.limit(offset + len)
+        pkt.buf.clear()
+        pkt.buf.put(outBuf)
+        pkt.buf.flip()
+        outBuf.limit(prevLimit)
+        outBuf.position(prevPos)
+
+        pkt.len = len
+        pkt.ptsUs = ptsUs
+        pkt.captureUs = captureUs
+        pkt.isIdr = isIdr
+
+        if (!pendingTxQueue.offer(pkt)) {
+            diagTxDrops.incrementAndGet()
+            if (isIdr) {
+                drainPendingTxQueue()
+                if (!pendingTxQueue.offer(pkt)) {
+                    if (freeTxPool.size < 10) freeTxPool.offer(pkt)
+                    return false
+                }
+                return true
+            }
+            if (freeTxPool.size < 10) freeTxPool.offer(pkt)
+            txDropUntilIdr.set(true)
+            try {
+                enc.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+            } catch (_: Throwable) {}
+            return false
+        }
+        val qSize = pendingTxQueue.size
+        var curQ = diagTxQMax.get()
+        while (qSize > curQ && !diagTxQMax.compareAndSet(curQ, qSize)) {
+            curQ = diagTxQMax.get()
+        }
+        return true
+    }
+
+    private fun recreateVideoPipeline(ew: Int, eh: Int, dpi: Int) {
+        if (!running.get()) return
+        if (!reconfiguring.compareAndSet(false, true)) {
+            pendingResize = Triple(ew, eh, dpi)
+            return
+        }
+        val t = Thread({
+            try {
+                var target = Triple(ew, eh, dpi)
+                while (running.get()) {
+                    val oldThread = videoThread
+                    val oldTxThread = txThread
+                    val oldCodec = codec
+                    val oldSurface = inputSurface
+                    codec = null
+                    inputSurface = null
+                    videoThread = null
+                    txThread = null
+                    virtualDisplay?.surface = null
+                    try { oldCodec?.signalEndOfInputStream() } catch (_: Throwable) {}
+                    try { oldCodec?.stop() } catch (_: Throwable) {}
+                    try { oldThread?.join(1500) } catch (_: Throwable) {}
+                    drainPendingTxQueue()
+                    oldTxThread?.interrupt()
+                    try { oldTxThread?.join(500) } catch (_: Throwable) {}
+                    if (oldThread?.isAlive != true) {
+                        try { oldCodec?.release() } catch (_: Throwable) {}
+                        try { oldSurface?.release() } catch (_: Throwable) {}
+                    }
+                    if (!running.get()) break
+                    startVideoPipeline(target.first, target.second, target.third)
+                    val next = pendingResize
+                    pendingResize = null
+                    if (next == null || (next.first == target.first && next.second == target.second)) {
+                        break
+                    }
+                    target = next
                 }
             } catch (_: Throwable) {
             } finally {
                 reconfiguring.set(false)
             }
-        }, "gubcam-mp-reconf").start()
+        }, "gubcam-mp-reconf")
+        reconfThread = t
+        t.start()
     }
 
     private fun drainVideoLoop(enc: MediaCodec, ew: Int, eh: Int) {
@@ -333,12 +492,24 @@ class ScreenProjectionStreamer(
         var csdSentGen = -1L
         var lastCsd: ByteArray? = null
         var videoPtsOffsetUs: Long? = null
+        var diagWinStartNs = System.nanoTime()
+        var diagFrames = 0
+        var lastPtsUs = -1L
+        var lastWallNs = -1L
+        var ptsMinUs = Long.MAX_VALUE
+        var ptsMaxUs = 0L
+        var wallMaxUs = 0L
 
         try {
             while (running.get() && codec === enc) {
+                if (txConfigInvalidated.getAndSet(false)) {
+                    csdSentGen = -1L
+                }
                 val connected = NativeBridge.isConnected()
                 val gen = if (connected) NativeBridge.sessionGeneration() else -1L
                 if (connected && gen != csdSentGen) {
+                    drainPendingTxQueue()
+                    txDropUntilIdr.set(false)
                     val csd = lastCsd ?: extractCsd(enc.outputFormat)
                     if (csd.isNotEmpty()) {
                         lastCsd = csd
@@ -351,11 +522,16 @@ class ScreenProjectionStreamer(
                             } catch (_: Throwable) {}
                         }
                     }
+                } else if (!connected && csdSentGen != -1L) {
+                    csdSentGen = -1L
+                    drainPendingTxQueue()
                 }
                 if (connected && NativeBridge.takeKeyframeRequest()) {
-                    enc.setParameters(Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                    })
+                    try {
+                        enc.setParameters(Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        })
+                    } catch (_: Throwable) {}
                 }
                 val idx = enc.dequeueOutputBuffer(info, 5_000)
                 when {
@@ -364,6 +540,8 @@ class ScreenProjectionStreamer(
                         val csd = extractCsd(enc.outputFormat)
                         if (csd.isNotEmpty()) {
                             lastCsd = csd
+                            drainPendingTxQueue()
+                            txDropUntilIdr.set(false)
                             if (connected && NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
                                 csdSentGen = gen
                             }
@@ -379,6 +557,8 @@ class ScreenProjectionStreamer(
                                     outBuf.limit(info.offset + info.size)
                                     outBuf.get(csd)
                                     lastCsd = csd
+                                    drainPendingTxQueue()
+                                    txDropUntilIdr.set(false)
                                     if (connected && NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
                                         csdSentGen = gen
                                     }
@@ -387,6 +567,8 @@ class ScreenProjectionStreamer(
                                         val csd = lastCsd ?: extractCsd(enc.outputFormat)
                                         if (csd.isNotEmpty()) {
                                             lastCsd = csd
+                                            drainPendingTxQueue()
+                                            txDropUntilIdr.set(false)
                                             if (NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
                                                 csdSentGen = gen
                                             }
@@ -394,23 +576,62 @@ class ScreenProjectionStreamer(
                                     }
                                     if (connected && csdSentGen == gen) {
                                         val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                        val captureUs = (System.nanoTime() - startNs) / 1000L
+                                        val nowNs = System.nanoTime()
+                                        val captureUs = (nowNs - startNs) / 1000L
                                         val offset = videoPtsOffsetUs
                                             ?: (info.presentationTimeUs - captureUs).also { videoPtsOffsetUs = it }
                                         val normPtsUs = (info.presentationTimeUs - offset).coerceAtLeast(0L)
+                                        if (lastPtsUs >= 0L && normPtsUs > lastPtsUs) {
+                                            val dPts = normPtsUs - lastPtsUs
+                                            if (dPts < ptsMinUs) ptsMinUs = dPts
+                                            if (dPts > ptsMaxUs) ptsMaxUs = dPts
+                                        }
+                                        if (lastWallNs >= 0L) {
+                                            val dWall = (nowNs - lastWallNs) / 1_000L
+                                            if (dWall > wallMaxUs) wallMaxUs = dWall
+                                        }
+                                        lastPtsUs = normPtsUs
+                                        lastWallNs = nowNs
                                         lastFrameSentMs = System.currentTimeMillis()
-                                        val sent = NativeBridge.sendVideoFrameDirect(
-                                            outBuf,
-                                            info.offset,
-                                            info.size,
-                                            normPtsUs,
-                                            captureUs,
-                                            0,
-                                            0,
-                                            isIdr,
-                                        )
-                                        if (!sent) {
-                                            csdSentGen = -1L
+                                        if (enqueueEncodedFrame(
+                                                outBuf = outBuf,
+                                                offset = info.offset,
+                                                len = info.size,
+                                                ptsUs = normPtsUs,
+                                                captureUs = captureUs,
+                                                isIdr = isIdr,
+                                                enc = enc,
+                                            )
+                                        ) {
+                                            diagFrames++
+                                        }
+                                        if (nowNs - diagWinStartNs >= 2_000_000_000L) {
+                                            val sec = (nowNs - diagWinStartNs) / 1_000_000_000.0
+                                            val pMin = if (ptsMinUs == Long.MAX_VALUE) 0.0 else ptsMinUs / 1000.0
+                                            val txMaxMs = diagTxMaxUs.getAndSet(0L) / 1000.0
+                                            val txQMax = diagTxQMax.getAndSet(0)
+                                            val txDrops = diagTxDrops.getAndSet(0)
+                                            if (txDrops > 0) {
+                                                GubCamLogger.w(
+                                                    "ScreenCadence",
+                                                    String.format(
+                                                        java.util.Locale.US,
+                                                        "fps=%.1f pts=%.1f..%.1fms wallMax=%.1fms txMax=%.1fms qMax=%d drops=%d",
+                                                        diagFrames / sec,
+                                                        pMin,
+                                                        ptsMaxUs / 1000.0,
+                                                        wallMaxUs / 1000.0,
+                                                        txMaxMs,
+                                                        txQMax,
+                                                        txDrops,
+                                                    ),
+                                                )
+                                            }
+                                            diagWinStartNs = nowNs
+                                            diagFrames = 0
+                                            ptsMinUs = Long.MAX_VALUE
+                                            ptsMaxUs = 0L
+                                            wallMaxUs = 0L
                                         }
                                     }
                                 }
@@ -450,41 +671,70 @@ class ScreenProjectionStreamer(
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
-            val rec = AudioRecord.Builder()
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(maxOf(minBuf, frameBytes * 8))
-                .setAudioPlaybackCaptureConfig(captureCfg)
-                .build()
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture AudioRecord failed to initialize (state=${rec.state})")
-                rec.release()
-                return
-            }
-            audioRecord = rec
-            rec.startRecording()
-            GubCamLogger.i("ScreenProjectionStreamer", "AudioPlaybackCapture started (48 kHz mono PCM)")
+            var rec: AudioRecord? = null
+            try {
+                val created = AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(maxOf(minBuf, frameBytes * 8))
+                    .setAudioPlaybackCaptureConfig(captureCfg)
+                    .build()
+                rec = created
+                if (created.state != AudioRecord.STATE_INITIALIZED) {
+                    GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture AudioRecord failed to initialize (state=${created.state})")
+                    return
+                }
+                if (!running.get()) return
+                audioRecord = created
+                created.startRecording()
+                GubCamLogger.i("ScreenProjectionStreamer", "AudioPlaybackCapture started (48 kHz mono PCM)")
 
-            val directBuf = ByteBuffer.allocateDirect(frameBytes)
-            val startNs = if (streamStartNs > 0L) streamStartNs else System.nanoTime()
-            var configuredGen = -1L
-            while (running.get()) {
-                directBuf.clear()
-                val read = rec.read(directBuf, frameBytes)
-                val connected = NativeBridge.isConnected()
-                val gen = if (connected) NativeBridge.sessionGeneration() else -1L
-                if (connected && gen != configuredGen) {
-                    if (NativeBridge.sendAudioConfig(false, 1, frameSamples, 0)) {
-                        configuredGen = gen
+                val frameBuf = ByteBuffer.allocateDirect(frameBytes)
+                val scratchBuf = ByteBuffer.allocateDirect(frameBytes)
+                var filled = 0
+                val startNs = if (streamStartNs > 0L) streamStartNs else System.nanoTime()
+                var configuredGen = -1L
+                while (running.get()) {
+                    val need = frameBytes - filled
+                    scratchBuf.clear()
+                    scratchBuf.limit(need)
+                    val read = created.read(scratchBuf, need)
+                    if (read > 0) {
+                        scratchBuf.position(0)
+                        scratchBuf.limit(read)
+                        frameBuf.position(filled)
+                        frameBuf.put(scratchBuf)
+                        filled += read
+                        if (filled < frameBytes) continue
+                        filled = 0
+
+                        val connected = NativeBridge.isConnected()
+                        val gen = if (connected) NativeBridge.sessionGeneration() else -1L
+                        if (connected && gen != configuredGen) {
+                            // Use Opus 96 kbps over Wi-Fi (8x lower packet overhead than raw PCM 768 kbps)
+                            // with seamless fallback to PCM if Opus init ever fails.
+                            val ok = NativeBridge.sendAudioConfig(true, 1, frameSamples, 96_000) ||
+                                NativeBridge.sendAudioConfig(false, 1, frameSamples, 0)
+                            if (ok) {
+                                configuredGen = gen
+                            }
+                        }
+                        if (connected && gen == configuredGen) {
+                            val ptsUs = (System.nanoTime() - startNs) / 1000L
+                            val ok = NativeBridge.sendSystemAudioPcmDirect(frameBuf, 0, frameBytes, ptsUs)
+                            if (!ok) {
+                                configuredGen = -1L
+                            }
+                        }
+                    } else if (read < 0) {
+                        GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture read error: $read")
+                        break
                     }
                 }
-                if (read > 0 && connected && gen == configuredGen) {
-                    val ptsUs = (System.nanoTime() - startNs) / 1000L
-                    val ok = NativeBridge.sendSystemAudioPcmDirect(directBuf, 0, read, ptsUs)
-                    if (!ok) {
-                        configuredGen = -1L
-                    }
-                } else if (read < 0) {
-                    GubCamLogger.w("ScreenProjectionStreamer", "AudioPlaybackCapture read error: $read")
+            } finally {
+                try { rec?.stop() } catch (_: Throwable) {}
+                try { rec?.release() } catch (_: Throwable) {}
+                if (audioRecord === rec) {
+                    audioRecord = null
                 }
             }
         } catch (t: Throwable) {
@@ -516,16 +766,35 @@ class ScreenProjectionStreamer(
         try { projection.unregisterCallback(projectionCallback) } catch (_: Throwable) {}
         try { virtualDisplay?.release() } catch (_: Throwable) {}
         virtualDisplay = null
-        try { audioRecord?.stop() } catch (_: Throwable) {}
-        try { audioRecord?.release() } catch (_: Throwable) {}
-        audioRecord = null
-        try { codec?.stop() } catch (_: Throwable) {}
-        try { codec?.release() } catch (_: Throwable) {}
-        codec = null
-        try { inputSurface?.release() } catch (_: Throwable) {}
-        inputSurface = null
+        val recRef = audioRecord
+        val codecRef = codec
+        val surfRef = inputSurface
+        try { recRef?.stop() } catch (_: Throwable) {}
+        try { codecRef?.signalEndOfInputStream() } catch (_: Throwable) {}
+        try { codecRef?.stop() } catch (_: Throwable) {}
+        try { reconfThread?.join(1500) } catch (_: Throwable) {}
+        reconfThread = null
+        val vt = videoThread
+        val tx = txThread
+        val at = audioThread
+        try { vt?.join(1500) } catch (_: Throwable) {}
+        drainPendingTxQueue()
+        tx?.interrupt()
+        try { tx?.join(500) } catch (_: Throwable) {}
+        try { at?.join(1500) } catch (_: Throwable) {}
+        videoThread = null
+        txThread = null
+        audioThread = null
+        if (at?.isAlive != true) {
+            try { recRef?.release() } catch (_: Throwable) {}
+            audioRecord = null
+        }
+        if (vt?.isAlive != true) {
+            try { codecRef?.release() } catch (_: Throwable) {}
+            codec = null
+            try { surfRef?.release() } catch (_: Throwable) {}
+            inputSurface = null
+        }
         try { projection.stop() } catch (_: Throwable) {}
-        videoThread?.join(500)
-        audioThread?.join(500)
     }
 }

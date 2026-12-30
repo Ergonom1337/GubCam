@@ -161,6 +161,9 @@ pub enum CameraControlCmd {
     SetPrivacyShield {
         enabled: bool,
     },
+    SetScreenFps {
+        fps: u16,
+    },
 }
 
 /// Capabilities of one physical/logical Android camera lens (`MSG_CAMERA_CAPABILITIES_REPORT`).

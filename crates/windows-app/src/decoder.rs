@@ -8,7 +8,7 @@ use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
-const FRAME_POOL_CAPACITY: usize = 3;
+const FRAME_POOL_CAPACITY: usize = 18;
 const FRAME_POOL_MAX_PLANE_BYTES: usize = 32 * 1024 * 1024;
 
 /// A decoded video frame: either planar I420 (`is_nv12 == false`) or semi-planar NV12
@@ -27,6 +27,9 @@ pub struct DecodedFrame {
     pub pts_us: u64,
     #[allow(dead_code)]
     pub is_keyframe: bool,
+    pub sensor_rot_deg: u16,
+    pub is_front: bool,
+    pub has_frame_orient: bool,
     pub backend: &'static str,
 }
 
@@ -43,6 +46,9 @@ impl DecodedFrame {
             is_nv12: false,
             pts_us: 0,
             is_keyframe: false,
+            sensor_rot_deg: 0,
+            is_front: false,
+            has_frame_orient: false,
             backend: "",
         }
     }
@@ -418,12 +424,12 @@ impl MfVideoDecoder {
             IMFActivate, IMFDXGIDeviceManager, IMFTransform, MFCreateDXGIDeviceManager,
             MFCreateMediaType, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
             MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoInterlace_Progressive,
-            MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+            MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
+            MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_REGISTER_TYPE_INFO, MF_LOW_LATENCY,
             MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-            MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+            MF_VERSION,
         };
         use windows::Win32::System::Com::{
             CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -448,12 +454,31 @@ impl MfVideoDecoder {
                 return Err(format!("MFStartup failed: {err}"));
             }
 
-            let cleanup_on_err = |msg: String| -> Result<Self, String> {
-                let _ = MFShutdown();
-                if com_initialized {
-                    CoUninitialize();
+            // RAII guard declared BEFORE all COM locals so Rust's LIFO drop order releases
+            // every COM/D3D11/MF interface strictly before MFShutdown() and CoUninitialize().
+            struct ComMfGuard {
+                com_initialized: bool,
+                mf_started: bool,
+                active: bool,
+            }
+            impl Drop for ComMfGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        unsafe {
+                            if self.mf_started {
+                                let _ = MFShutdown();
+                            }
+                            if self.com_initialized {
+                                CoUninitialize();
+                            }
+                        }
+                    }
                 }
-                Err(msg)
+            }
+            let mut init_guard = ComMfGuard {
+                com_initialized,
+                mf_started: true,
+                active: true,
             };
 
             // 1. Create D3D11 device + IMFDXGIDeviceManager for hardware D3D11VA / NVDEC.
@@ -530,20 +555,13 @@ impl MfVideoDecoder {
                 chosen.map(|t| (t, want_async))
             };
 
+            // Only enumerate synchronous MFTs (ProcessInput/ProcessOutput without IMFMediaEventGenerator).
             let sync_flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
-            let async_flags = MFT_ENUM_FLAG(
-                MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-            );
-            let Some((transform, is_async)) = try_enum(sync_flags, false)
-                .or_else(|| try_enum(async_flags, true))
-            else {
-                return cleanup_on_err(format!("No activatable MF decoder MFT for {codec:?}"));
+            let Some((transform, is_async)) = try_enum(sync_flags, false) else {
+                return Err(format!("No activatable synchronous MF decoder MFT for {codec:?}"));
             };
 
             if let Ok(attrs) = transform.GetAttributes() {
-                if is_async {
-                    let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
-                }
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
 
@@ -559,17 +577,15 @@ impl MfVideoDecoder {
             }
 
             // 3. Configure input media type.
-            let in_type = match MFCreateMediaType() {
-                Ok(t) => t,
-                Err(e) => return cleanup_on_err(format!("MFCreateMediaType input failed: {e}")),
-            };
+            let in_type = MFCreateMediaType()
+                .map_err(|e| format!("MFCreateMediaType input failed: {e}"))?;
             let _ = in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
             let _ = in_type.SetGUID(&MF_MT_SUBTYPE, &subtype);
             let _ = in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
             let packed_size = ((width.max(16) as u64) << 32) | (height.max(16) as u64);
             let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, packed_size);
             if let Err(e) = transform.SetInputType(0, &in_type, 0) {
-                return cleanup_on_err(format!("MF SetInputType({codec:?}) failed: {e}"));
+                return Err(format!("MF SetInputType({codec:?}) failed: {e}"));
             }
 
             let backend_label = if hw_active {
@@ -612,6 +628,8 @@ impl MfVideoDecoder {
                 mf_started: true,
                 backend_label,
             };
+            // Ownership of COM/MF lifetime transferred into MfVideoDecoder::drop.
+            init_guard.active = false;
 
             dec.negotiate_output_type()?;
             let _ = dec.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -963,21 +981,25 @@ impl MfVideoDecoder {
                 }
             }
 
-            // Fallback path: IMF2DBuffer::Lock2D (zero-copy stride view).
+            // Fallback path: IMF2DBuffer::Lock2D (zero-copy top-down stride view).
             if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
                 let mut ptr: *mut u8 = core::ptr::null_mut();
                 let mut pitch: i32 = 0;
                 if buf2d.Lock2D(&mut ptr, &mut pitch).is_ok() && !ptr.is_null() {
-                    let stride = pitch.unsigned_abs() as usize;
-                    let src_h = self.out_h as usize;
-                    let max_len = stride.saturating_mul(src_h).saturating_mul(3) / 2;
-                    let res = if self.is_nv12 {
-                        self.copy_nv12_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
-                    } else {
-                        self.copy_i420_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
-                    };
+                    if pitch > 0 {
+                        let stride = pitch as usize;
+                        let src_h = self.out_h as usize;
+                        let max_len = stride.saturating_mul(src_h).saturating_mul(3) / 2;
+                        let res = if self.is_nv12 {
+                            self.copy_nv12_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
+                        } else {
+                            self.copy_i420_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
+                        };
+                        let _ = buf2d.Unlock2D();
+                        return Ok(res);
+                    }
+                    // Negative pitch (bottom-up): fall through to IMFMediaBuffer::Lock.
                     let _ = buf2d.Unlock2D();
-                    return Ok(res);
                 }
             }
 
@@ -1160,13 +1182,21 @@ impl Drop for MfVideoDecoder {
 /// Selects the best working video decoder for the given codec and stream dimensions.
 ///
 /// Prefers hardware Media Foundation (D3D11VA) for both H.264 and H.265 (HEVC),
-/// falling back cleanly to `OpenH264Decoder` (CPU) for H.264.
-pub fn create_best_decoder(codec: VideoCodec, width: u16, height: u16) -> Box<dyn VideoDecoder> {
+/// falling back cleanly to `OpenH264Decoder` (CPU) for H.264. Returns `Err` for HEVC
+/// when no HEVC decoder is available instead of silently feeding HEVC to OpenH264.
+pub fn try_create_best_decoder(
+    codec: VideoCodec,
+    width: u16,
+    height: u16,
+) -> Result<Box<dyn VideoDecoder>, String> {
     #[cfg(target_os = "windows")]
     {
         match MfVideoDecoder::new(codec, width, height) {
-            Ok(dec) => return Box::new(dec),
+            Ok(dec) => return Ok(Box::new(dec)),
             Err(err) => {
+                if codec == VideoCodec::Hevc {
+                    return Err(format!("No HEVC decoder available: {err}"));
+                }
                 tracing::warn!(
                     ?codec,
                     width,
@@ -1179,15 +1209,18 @@ pub fn create_best_decoder(codec: VideoCodec, width: u16, height: u16) -> Box<dy
     }
 
     if codec == VideoCodec::Hevc {
-        tracing::error!("HEVC requested but no Media Foundation HEVC decoder could be initialized");
+        return Err("HEVC requested but no Media Foundation HEVC decoder is available".to_string());
     }
 
-    match OpenH264Decoder::new() {
-        Ok(dec) => Box::new(dec),
-        Err(err) => {
-            panic!("Failed to initialize OpenH264 fallback decoder: {err}");
-        }
-    }
+    OpenH264Decoder::new()
+        .map(|dec| Box::new(dec) as Box<dyn VideoDecoder>)
+        .map_err(|err| format!("Failed to initialize OpenH264 fallback decoder: {err}"))
+}
+
+#[allow(dead_code)]
+pub fn create_best_decoder(codec: VideoCodec, width: u16, height: u16) -> Box<dyn VideoDecoder> {
+    try_create_best_decoder(codec, width, height)
+        .unwrap_or_else(|err| panic!("{err}"))
 }
 
 #[cfg(test)]
@@ -1228,7 +1261,7 @@ mod tests {
         assert_eq!(f2.u.as_ptr(), u_ptr, "UV buffer must be reused without realloc");
 
         pool.recycle(f2);
-        for _ in 0..5 {
+        for _ in 0..(FRAME_POOL_CAPACITY + 2) {
             pool.recycle(DecodedFrame::empty());
         }
         assert_eq!(pool.len(), FRAME_POOL_CAPACITY);

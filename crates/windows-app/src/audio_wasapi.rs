@@ -833,7 +833,7 @@ mod win {
                     mono_scratch.resize(avail_usize, 0.0);
                 }
 
-                let popped = match jitter.try_lock() {
+                let popped = match jitter.lock() {
                     Ok(mut jb) => {
                         let n = jb.pop_samples(&mut mono_scratch[..avail_usize]);
                         buffered_ms = jb.buffered_ms();
@@ -903,8 +903,7 @@ mod win {
                 continue;
             };
 
-            let is_default_speakers =
-                chosen.is_default && chosen.kind == EndpointKind::Speakers;
+            let is_default_speakers = chosen.kind == EndpointKind::Speakers;
             shared
                 .primary_is_default_speakers
                 .store(is_default_speakers, Ordering::Release);
@@ -943,12 +942,14 @@ mod win {
             );
 
             let mut last_status_update = Instant::now() - Duration::from_secs(1);
+            let mut idle_timeouts: u32 = 0;
 
             while !shared.stop.load(Ordering::Acquire)
                 && !shared.reconfigure_primary.load(Ordering::Acquire)
             {
                 let wait = unsafe { WaitForSingleObject(stream.event.0, 50) };
                 if wait == WAIT_OBJECT_0 {
+                    idle_timeouts = 0;
                     match pump_audio_frames(&stream, &shared.jitter, &mut mono_scratch) {
                         Ok((buffered_ms, underruns)) => {
                             if last_status_update.elapsed() >= Duration::from_millis(40) {
@@ -983,6 +984,17 @@ mod win {
                                     error: Some(err),
                                 },
                             );
+                            std::thread::sleep(Duration::from_millis(250));
+                            break;
+                        }
+                    }
+                } else {
+                    // Periodically probe GetCurrentPadding() to detect silent device invalidation.
+                    idle_timeouts = idle_timeouts.saturating_add(1);
+                    if idle_timeouts >= 5 {
+                        idle_timeouts = 0;
+                        if let Err(e) = unsafe { stream.audio_client.GetCurrentPadding() } {
+                            tracing::warn!(endpoint = %chosen.name, error = %e, "WASAPI primary device invalidated during idle poll; reconnecting");
                             std::thread::sleep(Duration::from_millis(250));
                             break;
                         }
@@ -1064,6 +1076,7 @@ mod win {
 
             tracing::info!(endpoint = %mon_name, "WASAPI speakers/monitor stream started");
 
+            let mut mon_idle_timeouts: u32 = 0;
             while !shared.stop.load(Ordering::Acquire)
                 && !shared.reconfigure_monitor.load(Ordering::Acquire)
                 && (shared.self_monitor_enabled.load(Ordering::Acquire)
@@ -1072,12 +1085,23 @@ mod win {
                 && !shared.primary_is_default_speakers.load(Ordering::Acquire)
             {
                 let wait = unsafe { WaitForSingleObject(stream.event.0, 50) };
-                if wait == WAIT_OBJECT_0
-                    && pump_audio_frames(&stream, &shared.monitor_jitter, &mut mono_scratch)
+                if wait == WAIT_OBJECT_0 {
+                    mon_idle_timeouts = 0;
+                    if pump_audio_frames(&stream, &shared.monitor_jitter, &mut mono_scratch)
                         .is_err()
-                {
-                    std::thread::sleep(Duration::from_millis(250));
-                    break;
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                        break;
+                    }
+                } else {
+                    mon_idle_timeouts = mon_idle_timeouts.saturating_add(1);
+                    if mon_idle_timeouts >= 5 {
+                        mon_idle_timeouts = 0;
+                        if unsafe { stream.audio_client.GetCurrentPadding() }.is_err() {
+                            std::thread::sleep(Duration::from_millis(250));
+                            break;
+                        }
+                    }
                 }
             }
 

@@ -83,6 +83,7 @@ pub struct M3EState {
     pub pairing_uri: String,
     pub pairing_matrix: QrMatrix,
     pub pairing_ip_port: String,
+    pub pairing_token: String,
     pub pairing_token_preview: String,
     pub qr_modal_open: bool,
     pub qr_copied_until: Option<Instant>,
@@ -147,6 +148,7 @@ impl M3EState {
             pairing_uri,
             pairing_matrix,
             pairing_ip_port,
+            pairing_token: token,
             pairing_token_preview,
             qr_modal_open: false,
             qr_copied_until: None,
@@ -259,6 +261,7 @@ impl M3EState {
         self.pairing_uri = uri;
         self.pairing_ip_port = format!("{ip}:{listen_port}");
         self.pairing_token_preview = token.chars().take(8).collect::<String>();
+        self.pairing_token = token;
         self.qr_copied_until = None;
     }
 

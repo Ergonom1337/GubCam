@@ -1,9 +1,10 @@
 //! Async TCP server, USB ADB forward client, live audio DSP/WASAPI dispatch,
 //! and built-in H.264 / Audio loopback self-test senders.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,14 +14,16 @@ use core_audio::{
     DspConfig, VuMeterSnapshot, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
 use core_proto::{
-    compute_rtt_and_offset_us, contains_idr_nal, extract_sps_pps, random_nonce16, AudioCodec,
+    compute_rtt_and_offset_us, contains_idr_nal, extract_sps_pps, random_nonce16,
+    verify_auth_proof, AudioCodec,
     AudioConfigPayload, AudioControlCmd, AudioFramePayload, AudioProfileSpec, AuthMode,
     CameraCapabilitiesReport, CameraControlCmd, CameraStateSync, ChannelId, ClientAuth,
     ClientHello, ClipboardOrigin, ClipboardSet, ClockSyncPing, ClockSyncPong, ColorSpace,
     DeviceHealthReport, DspConfigPayload, EphemeralKeypair, FileChunkPayload, FileFinishPayload,
     FileStartPayload, FileTransferKind, Frame, FrameFlags, FrameHeader, HandshakeStatus,
     KeyCodeEvent, KeyframeReason, OperatingMode, RxCipher, ScrollEvent, ServerAuthAck, ServerHello,
-    SessionRole, SetOperatingModeAck, SetOperatingModeReq, SystemControlEvent, TextInjectEvent,
+    SessionRole, SetOperatingModeAck, SetOperatingModeReq, Sha256Digest, SystemControlEvent,
+    TextInjectEvent,
     TouchPointerEvent, TransportKind, TxCipher, VideoCodec, VideoConfigPayload,
     VideoFeedbackPayload, VideoFramePayload, FILE_CHUNK_SIZE, HEADER_LEN, MSG_AUDIO_CONFIG,
     MSG_AUDIO_CONTROL_CMD, MSG_AUDIO_FRAME, MSG_CAMERA_CAPABILITIES_REPORT, MSG_CAMERA_CONTROL_CMD,
@@ -29,7 +32,7 @@ use core_proto::{
     MSG_FILE_FINISH, MSG_FILE_START, MSG_KEY_CODE, MSG_PING, MSG_PONG, MSG_SCROLL,
     MSG_SERVER_AUTH_ACK, MSG_SERVER_HELLO, MSG_SET_OPERATING_MODE_ACK, MSG_SET_OPERATING_MODE_REQ,
     MSG_SYSTEM_CONTROL, MSG_TEXT_INJECT, MSG_TOUCH_POINTER, MSG_VIDEO_CONFIG, MSG_VIDEO_FEEDBACK,
-    MSG_VIDEO_FRAME, PROTOCOL_VERSION, VIDEO_FRAME_FLAG_IDR,
+    MSG_VIDEO_FRAME, PROTOCOL_VERSION, VIDEO_FRAME_FLAG_FRONT_CAM, VIDEO_FRAME_FLAG_IDR,
 };
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, SpsPpsStrategy,
@@ -37,14 +40,14 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVBuffer;
 use openh264::OpenH264API;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use winit::event_loop::EventLoopProxy;
 
 use crate::audio_wasapi::{enumerate_render_endpoints, AudioEndpointInfo, WasapiAudioOutput};
-use crate::decoder::{create_best_decoder, DecodedFrame, FramePool};
+use crate::decoder::{try_create_best_decoder, DecodedFrame, FramePool};
 use crate::recorder::{MediaRecorder, VideoConfigOutcome};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 51740;
@@ -113,6 +116,10 @@ pub enum AppEvent {
     #[allow(dead_code)]
     ClockSyncUpdated { rtt_ms: f32, offset_us: i64 },
     RxBitrateUpdated(u32),
+    ListenPortChanged {
+        port: u16,
+        error: Option<String>,
+    },
     RecordingStatusChanged {
         active: bool,
         duration_secs: u64,
@@ -228,19 +235,67 @@ impl AtomicVuMeter {
     }
 }
 
-/// Latest-frame-wins mailbox paired with a 3-slot `FramePool` so slow UI/present never builds a
-/// backlog of stale frames and steady-state decoding performs zero per-frame buffer allocations.
+const MAX_BUFFERED_FRAMES: usize = 16;
+
+/// Per-second pipeline cadence diagnostics collected atomically across RX, decode, and queue stages.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FramePipelineDiag {
+    pub rx_max_ms: f32,
+    pub jit_max_ms: f32,
+    pub rx_hitches: u32,
+    pub dec_max_ms: f32,
+    pub slot_evicts: u32,
+    pub slot_q_max: u32,
+}
+
+#[derive(Default)]
+struct FrameSlotDiag {
+    rx_max_us: AtomicU32,
+    jit_max_us: AtomicU32,
+    rx_hitches: AtomicU32,
+    dec_max_us: AtomicU32,
+    slot_evicts: AtomicU32,
+    slot_q_max: AtomicU32,
+}
+
+/// Bounded jitter-absorbing decoded frame queue paired with a reusable `FramePool` so
+/// network/USB arrival bursts do not overwrite unrendered frames while latency stays capped.
 #[derive(Clone, Default)]
 pub struct LatestFrameSlot {
-    inner: Arc<Mutex<Option<DecodedFrame>>>,
+    inner: Arc<Mutex<VecDeque<DecodedFrame>>>,
     pool: FramePool,
+    diag: Arc<FrameSlotDiag>,
 }
 
 impl LatestFrameSlot {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_FRAMES))),
             pool: FramePool::new(),
+            diag: Arc::new(FrameSlotDiag::default()),
+        }
+    }
+
+    pub fn record_rx_gap_us(&self, dt_us: u32, jitter_us: u32, hitch: bool) {
+        self.diag.rx_max_us.fetch_max(dt_us, Ordering::Relaxed);
+        self.diag.jit_max_us.fetch_max(jitter_us, Ordering::Relaxed);
+        if hitch {
+            self.diag.rx_hitches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_decode_us(&self, dur_us: u32) {
+        self.diag.dec_max_us.fetch_max(dur_us, Ordering::Relaxed);
+    }
+
+    pub fn take_diag_snapshot(&self) -> FramePipelineDiag {
+        FramePipelineDiag {
+            rx_max_ms: self.diag.rx_max_us.swap(0, Ordering::Relaxed) as f32 / 1000.0,
+            jit_max_ms: self.diag.jit_max_us.swap(0, Ordering::Relaxed) as f32 / 1000.0,
+            rx_hitches: self.diag.rx_hitches.swap(0, Ordering::Relaxed),
+            dec_max_ms: self.diag.dec_max_us.swap(0, Ordering::Relaxed) as f32 / 1000.0,
+            slot_evicts: self.diag.slot_evicts.swap(0, Ordering::Relaxed),
+            slot_q_max: self.diag.slot_q_max.swap(0, Ordering::Relaxed),
         }
     }
 
@@ -249,18 +304,59 @@ impl LatestFrameSlot {
     }
 
     pub fn store(&self, frame: DecodedFrame) {
-        let displaced = if let Ok(mut guard) = self.inner.lock() {
-            guard.replace(frame)
-        } else {
-            None
-        };
-        if let Some(old) = displaced {
+        let mut evicted: Vec<DecodedFrame> = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            while guard.len() >= MAX_BUFFERED_FRAMES {
+                if let Some(old) = guard.pop_front() {
+                    evicted.push(old);
+                }
+            }
+            guard.push_back(frame);
+            self.diag
+                .slot_q_max
+                .fetch_max(guard.len() as u32, Ordering::Relaxed);
+        }
+        if !evicted.is_empty() {
+            self.diag
+                .slot_evicts
+                .fetch_add(evicted.len() as u32, Ordering::Relaxed);
+        }
+        for old in evicted {
             self.pool.recycle(old);
         }
     }
 
     pub fn take(&self) -> Option<DecodedFrame> {
-        self.inner.lock().ok().and_then(|mut g| g.take())
+        self.inner.lock().ok().and_then(|mut g| g.pop_front())
+    }
+
+    pub fn take_latest(&self) -> Option<DecodedFrame> {
+        let mut discarded: Vec<DecodedFrame> = Vec::new();
+        let latest = if let Ok(mut g) = self.inner.lock() {
+            while g.len() > 1 {
+                if let Some(old) = g.pop_front() {
+                    discarded.push(old);
+                }
+            }
+            g.pop_front()
+        } else {
+            None
+        };
+        for old in discarded {
+            self.pool.recycle(old);
+        }
+        latest
+    }
+
+    pub fn peek_pts_us(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.front().map(|f| f.pts_us))
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn recycle(&self, frame: DecodedFrame) {
@@ -268,7 +364,13 @@ impl LatestFrameSlot {
     }
 
     pub fn discard(&self) {
-        if let Some(old) = self.take() {
+        let mut drained: Vec<DecodedFrame> = Vec::new();
+        if let Ok(mut g) = self.inner.lock() {
+            while let Some(old) = g.pop_front() {
+                drained.push(old);
+            }
+        }
+        for old in drained {
             self.pool.recycle(old);
         }
     }
@@ -345,12 +447,12 @@ pub enum NetCommand {
         mode: OperatingMode,
     },
     ConnectScrcpyAdb {
-        wireless_addr: Option<String>,
         max_size: u16,
         fps: u16,
         audio: bool,
         use_hevc: bool,
     },
+    ChangeListenPort(u16),
     RequestKeyframe,
     DisconnectActive,
     SetOperatingMode {
@@ -374,6 +476,7 @@ pub enum NetCommand {
     SendClipboard(ClipboardSet),
     SendDroppedFiles(Vec<PathBuf>),
     SendCameraControl(CameraControlCmd),
+    SetQrToken(String),
     StartRecording {
         dir: PathBuf,
         stem: String,
@@ -448,7 +551,7 @@ fn codec_kind_from_proto(codec: AudioCodec, bitrate_bps: u32) -> AudioCodecKind 
 }
 
 /// Async read of a single `core-proto` v1 frame.
-async fn read_frame_async(stream: &mut OwnedReadHalf) -> Result<Frame, String> {
+async fn read_frame_async<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Frame, String> {
     let mut header_bytes = [0u8; HEADER_LEN];
     stream
         .read_exact(&mut header_bytes)
@@ -490,8 +593,8 @@ async fn write_frame_async(stream: &mut OwnedWriteHalf, frame: &Frame) -> Result
 }
 
 /// Async read of a single `core-proto` v1 frame, optionally decrypting via `rx_cipher`.
-async fn read_frame_enc_async(
-    stream: &mut OwnedReadHalf,
+async fn read_frame_enc_async<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
     rx_cipher: &mut Option<RxCipher>,
 ) -> Result<Frame, String> {
     let raw = read_frame_async(stream).await?;
@@ -567,14 +670,59 @@ struct HandshakedSession {
     tx_cipher: Option<TxCipher>,
     rx_cipher: Option<RxCipher>,
     encrypted: bool,
+    qr_authenticated: bool,
 }
+
+#[cfg(windows)]
+fn configure_windows_tcp_quickack(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const core::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut core::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+            lp_completion_routine: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    // Disable Windows 40 ms TCP Delayed ACK so Android's TCP Tail Loss Probe
+    // never fires spurious retransmissions on low-RTT Wi-Fi links.
+    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+    let freq: u32 = 1;
+    let mut bytes_returned: u32 = 0;
+    let raw = stream.as_raw_socket() as usize;
+    let rc = unsafe {
+        WSAIoctl(
+            raw,
+            SIO_TCP_SET_ACK_FREQUENCY,
+            (&freq as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    tracing::debug!(rc, "Configured Windows TCP QuickACK (SIO_TCP_SET_ACK_FREQUENCY=1)");
+}
+
+#[cfg(not(windows))]
+fn configure_windows_tcp_quickack(_stream: &TcpStream) {}
 
 /// Completes the server-side `core-proto` v1 handshake without disturbing any active session.
 async fn perform_server_handshake(
     stream: TcpStream,
     peer: SocketAddr,
+    active_qr_token: Arc<Mutex<String>>,
 ) -> Result<HandshakedSession, String> {
     let _ = stream.set_nodelay(true);
+    configure_windows_tcp_quickack(&stream);
     let (mut reader, mut writer) = stream.into_split();
 
     // 1. Read ClientHello
@@ -591,6 +739,13 @@ async fn perform_server_handshake(
         .decode_postcard()
         .map_err(|e| format!("ClientHello decode failed: {e}"))?;
 
+    if client_hello.proto_ver != PROTOCOL_VERSION as u16 {
+        return Err(format!(
+            "Protocol version mismatch: client={} host={}",
+            client_hello.proto_ver, PROTOCOL_VERSION
+        ));
+    }
+
     tracing::info!(
         device = %client_hello.device_name,
         transport = ?client_hello.transport_kind,
@@ -598,18 +753,20 @@ async fn perform_server_handshake(
         "Received ClientHello"
     );
 
-    // 2. Reply ServerHello (negotiate X25519 + ChaCha20-Poly1305 AEAD on Wi-Fi TCP)
-    let use_aead = client_hello.transport_kind == TransportKind::WifiTcp;
-    let (server_hello, mut tx_cipher, mut rx_cipher) = if use_aead {
+    // 2. Reply ServerHello — ALWAYS enforce X25519 + ChaCha20-Poly1305 AEAD for non-loopback peers
+    // so remote clients cannot downgrade encryption by spoofing TransportKind::UsbAdb.
+    let use_aead = !peer.ip().is_loopback() || client_hello.transport_kind == TransportKind::WifiTcp;
+    let nonce_c = client_hello.nonce_c;
+    let (server_hello, mut tx_cipher, mut rx_cipher, nonce_s) = if use_aead {
         if client_hello.client_eph_x25519_pk.iter().all(|&b| b == 0) {
-            return Err("Wi-Fi client sent empty X25519 public key".to_string());
+            return Err("Encrypted peer sent empty X25519 public key".to_string());
         }
         let kp = EphemeralKeypair::generate().map_err(|e| format!("X25519 keygen failed: {e}"))?;
         let nonce_s = random_nonce16().map_err(|e| format!("nonce gen failed: {e}"))?;
         let (tx, rx) = kp
             .derive_session_cipher(
                 &client_hello.client_eph_x25519_pk,
-                &client_hello.nonce_c,
+                &nonce_c,
                 &nonce_s,
                 SessionRole::Server,
             )
@@ -622,16 +779,17 @@ async fn perform_server_handshake(
             host_eph_x25519_pk: kp.public_bytes(),
             nonce_s,
         };
-        (sh, Some(tx), Some(rx))
+        (sh, Some(tx), Some(rx), nonce_s)
     } else {
+        let nonce_s = [0x5A; 16];
         let sh = ServerHello {
             host_uuid: "00000000-0000-4000-8000-67756263616d".to_string(),
             host_name: "GubCam Windows Host".to_string(),
             auth_mode: AuthMode::UsbTrusted,
             host_eph_x25519_pk: [0u8; 32],
-            nonce_s: [0x5A; 16],
+            nonce_s,
         };
-        (sh, None, None)
+        (sh, None, None, nonce_s)
     };
     let mut hs_seq = 1u32;
     let sh_frame = Frame::from_postcard(
@@ -660,7 +818,36 @@ async fn perform_server_handshake(
         .decode_postcard()
         .map_err(|e| format!("ClientAuth decode failed: {e}"))?;
 
-    // 4. Reply ServerAuthAck (encrypted when AEAD is active)
+    // 4. Verify QR token auth proof when presented
+    let mut qr_authenticated = false;
+    if !client_auth.auth_proof.is_empty() {
+        let expected_tok = active_qr_token
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if verify_auth_proof(&client_auth.auth_proof, expected_tok.as_bytes(), &nonce_c, &nonce_s) {
+            qr_authenticated = true;
+        } else {
+            let deny = ServerAuthAck {
+                status: HandshakeStatus::ErrExpiredQr,
+                issued_long_term_pair_token: None,
+                max_bitrate_kbps: 0,
+            };
+            if let Ok(deny_frame) = Frame::from_postcard(
+                ChannelId::Handshake,
+                FrameFlags::NONE,
+                MSG_SERVER_AUTH_ACK,
+                0,
+                hs_seq,
+                &deny,
+            ) {
+                let _ = write_frame_enc_async(&mut writer, &deny_frame, &mut tx_cipher).await;
+            }
+            return Err("QR pairing token verification failed".to_string());
+        }
+    }
+
+    // 5. Reply ServerAuthAck (encrypted when AEAD is active)
     let ack = ServerAuthAck {
         status: HandshakeStatus::Ok,
         issued_long_term_pair_token: None,
@@ -686,6 +873,7 @@ async fn perform_server_handshake(
         tx_cipher,
         rx_cipher,
         encrypted: use_aead,
+        qr_authenticated,
     })
 }
 
@@ -702,10 +890,17 @@ async fn handle_client_session(
     proxy: EventLoopProxy<AppEvent>,
     ctrl_rx: mpsc::Receiver<SessionControlMsg>,
     disconnect_flag: Arc<AtomicBool>,
+    disconnect_notify: Arc<tokio::sync::Notify>,
+    active_session_gen: Arc<AtomicU64>,
+    my_session_gen: u64,
+    active_qr_token: Arc<Mutex<String>>,
 ) -> Result<(), String> {
-    let hs = tokio::time::timeout(Duration::from_secs(5), perform_server_handshake(stream, peer))
-        .await
-        .map_err(|_| "Handshake timed out".to_string())??;
+    let hs = tokio::time::timeout(
+        Duration::from_secs(5),
+        perform_server_handshake(stream, peer, active_qr_token),
+    )
+    .await
+    .map_err(|_| "Handshake timed out".to_string())??;
     run_handshaked_session(
         hs,
         transport_label,
@@ -716,6 +911,9 @@ async fn handle_client_session(
         proxy,
         ctrl_rx,
         disconnect_flag,
+        disconnect_notify,
+        active_session_gen,
+        my_session_gen,
     )
     .await
 }
@@ -724,7 +922,7 @@ async fn handle_client_session(
 ///
 /// Uses a dedicated TX task and a dedicated RX loop so `read_frame_async` is NEVER
 /// cancelled mid-frame by `tokio::select!`, eliminating random disconnects and zoom-drag kills.
-/// H.264 decoding runs on a dedicated worker thread fed via a bounded `sync_channel(4)`.
+/// Video decoding runs on a dedicated worker thread fed via a bounded `sync_channel(16)`.
 #[allow(clippy::too_many_arguments)]
 async fn run_handshaked_session(
     hs: HandshakedSession,
@@ -736,9 +934,12 @@ async fn run_handshaked_session(
     proxy: EventLoopProxy<AppEvent>,
     mut ctrl_rx: mpsc::Receiver<SessionControlMsg>,
     disconnect_flag: Arc<AtomicBool>,
+    disconnect_notify: Arc<tokio::sync::Notify>,
+    active_session_gen: Arc<AtomicU64>,
+    my_session_gen: u64,
 ) -> Result<(), String> {
     let HandshakedSession {
-        mut reader,
+        reader,
         mut writer,
         peer,
         client_hello,
@@ -746,7 +947,9 @@ async fn run_handshaked_session(
         mut tx_cipher,
         mut rx_cipher,
         encrypted,
+        qr_authenticated: _,
     } = hs;
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
 
     tracing::info!(
         device = %client_hello.device_name,
@@ -816,9 +1019,14 @@ async fn run_handshaked_session(
             au: Bytes,
             pts_us: u64,
             is_idr: bool,
+            rot_deg: u16,
+            is_front: bool,
+            has_orient: bool,
         },
     }
-    let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
+    let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(32);
+    let drop_until_idr = Arc::new(AtomicBool::new(false));
+    let dec_drop_until_idr = drop_until_idr.clone();
     let dec_slot = frame_slot.clone();
     let dec_proxy = proxy.clone();
     let dec_dev = device_name.clone();
@@ -829,7 +1037,8 @@ async fn run_handshaked_session(
         .name("gubcam-video-dec".to_string())
         .spawn(move || {
             let mut local_codec = VideoCodec::H264;
-            let mut decoder = create_best_decoder(local_codec, 640, 360);
+            let mut decoder = try_create_best_decoder(local_codec, 640, 360)
+                .unwrap_or_else(|e| panic!("Initial H.264 decoder failed: {e}"));
             decoder.set_frame_pool(dec_slot.pool());
             let mut local_w: u16 = 0;
             let mut local_h: u16 = 0;
@@ -852,10 +1061,43 @@ async fn run_handshaked_session(
                             continue;
                         }
                         last_config_at = Instant::now();
-                        local_codec = codec;
-                        local_w = width;
-                        local_h = height;
-                        decoder = create_best_decoder(codec, width, height);
+                        match try_create_best_decoder(codec, width, height) {
+                            Ok(new_dec) => {
+                                local_codec = codec;
+                                local_w = width;
+                                local_h = height;
+                                decoder = new_dec;
+                            }
+                            Err(err) => {
+                                tracing::error!(?codec, error = %err, "Decoder unavailable; requesting H.264 fallback");
+                                if let Ok(sw) = crate::decoder::OpenH264Decoder::new() {
+                                    local_codec = VideoCodec::H264;
+                                    local_w = width;
+                                    local_h = height;
+                                    decoder = Box::new(sw);
+                                }
+                                if codec == VideoCodec::Hevc {
+                                    let fb = CameraControlCmd::SetStreamFormat {
+                                        width,
+                                        height,
+                                        fps: 30,
+                                        codec: VideoCodec::H264,
+                                        bitrate_kbps: 0,
+                                    };
+                                    if let Ok(f) = Frame::from_postcard(
+                                        ChannelId::Control,
+                                        FrameFlags::NONE,
+                                        MSG_CAMERA_CONTROL_CMD,
+                                        0,
+                                        0,
+                                        &fb,
+                                    ) {
+                                        let _ = dec_reply_tx.try_send(TxReply::RawFrame(f));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         decoder.set_frame_pool(dec_slot.pool());
                         local_csd = csd;
                         if !local_csd.is_empty() {
@@ -863,11 +1105,26 @@ async fn run_handshaked_session(
                         }
                         first_video_reported = false;
                         waiting_for_idr = false;
+                        dec_drop_until_idr.store(false, Ordering::Release);
                         consecutive_errors = 0;
                     }
-                    DecodeJob::Frame { au, pts_us, is_idr } => {
+                    DecodeJob::Frame {
+                        au,
+                        pts_us,
+                        is_idr,
+                        rot_deg,
+                        is_front,
+                        has_orient,
+                    } => {
                         if dec_dsp_state.is_audio_only() {
                             continue;
+                        }
+                        if dec_drop_until_idr.load(Ordering::Acquire) {
+                            if is_idr {
+                                dec_drop_until_idr.store(false, Ordering::Release);
+                            } else {
+                                continue;
+                            }
                         }
                         if waiting_for_idr && !is_idr {
                             continue;
@@ -875,8 +1132,14 @@ async fn run_handshaked_session(
                         if is_idr {
                             waiting_for_idr = false;
                         }
+                        let dec_t0 = Instant::now();
                         match decoder.decode(&au, pts_us, is_idr) {
-                            Ok(Some(decoded)) => {
+                            Ok(Some(mut decoded)) => {
+                                decoded.sensor_rot_deg = rot_deg;
+                                decoded.is_front = is_front;
+                                decoded.has_frame_orient = has_orient;
+                                let dec_us = dec_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                                dec_slot.record_decode_us(dec_us);
                                 if !first_video_reported {
                                     first_video_reported = true;
                                     push_status(
@@ -950,6 +1213,22 @@ async fn run_handshaked_session(
             tokio::select! {
                 biased;
                 _ = clock_sync_tick.tick() => {
+                    if tx_dsp_state.is_screen_mirror() {
+                        // android-scrcpy-agent answers MSG_PING (not MSG_CLOCK_SYNC_PING), keeping
+                        // the 10s RX timeout alive when the phone screen is idle or turned off.
+                        if let Ok(pf) = Frame::new(
+                            ChannelId::Handshake,
+                            FrameFlags::NONE,
+                            MSG_PING,
+                            0,
+                            telemetry_seq,
+                            Bytes::new(),
+                        ) {
+                            if write_frame_enc_async(&mut writer, &pf, &mut tx_cipher).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     let ping = ClockSyncPing {
                         seq: telemetry_seq,
                         t1_pc_send_us: session_start.elapsed().as_micros() as u64,
@@ -1264,22 +1543,34 @@ async fn run_handshaked_session(
                             };
                             let open_path = path.clone();
                             let open_res = tokio::task::spawn_blocking(move || {
-                                let file = std::fs::File::open(&open_path)?;
+                                use std::io::Read;
+                                let mut file = std::fs::File::open(&open_path)?;
                                 let meta = file.metadata()?;
-                                Ok::<_, std::io::Error>((file, meta.len()))
+                                let mut hasher = Sha256Digest::new();
+                                let mut tmp = vec![0u8; FILE_CHUNK_SIZE];
+                                loop {
+                                    let n = file.read(&mut tmp)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    hasher.update(&tmp[..n]);
+                                }
+                                let digest = hasher.finalize();
+                                let file = std::fs::File::open(&open_path)?;
+                                Ok::<_, std::io::Error>((file, meta.len(), digest))
                             })
                             .await
                             .map_err(|e| std::io::Error::other(e.to_string()))
                             .and_then(|r| r);
                             match open_res {
-                                Ok((file, total_size)) => {
+                                Ok((file, total_size, sha256)) => {
                                     let transfer_id = ctrl_seq;
                                     ctrl_seq = ctrl_seq.wrapping_add(1);
                                     let start = FileStartPayload {
                                         transfer_id,
                                         kind,
                                         total_size,
-                                        sha256: [0u8; 32],
+                                        sha256,
                                         filename: filename.clone(),
                                     };
                                     let mut ok = false;
@@ -1301,6 +1592,10 @@ async fn run_handshaked_session(
                                         let mut file_opt = Some(file);
                                         let mut buf_opt = Some(vec![0u8; FILE_CHUNK_SIZE]);
                                         loop {
+                                            if tx_disc.load(Ordering::Relaxed) {
+                                                ok = false;
+                                                break;
+                                            }
                                             let Some(mut f_handle) = file_opt.take() else {
                                                 ok = false;
                                                 break;
@@ -1401,13 +1696,17 @@ async fn run_handshaked_session(
     // Dedicated uninterrupted RX loop: `read_frame_async` is NEVER cancelled mid-frame!
     let mut audio_dsp = AudioDspChain::new(dsp_state.current());
     let mut audio_decoder: Option<AudioDecoder> = None;
-    let mut audio_decode_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 2);
+    let mut audio_channels: u8 = 1;
+    let mut audio_decode_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 4);
+    let mut audio_mono_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 2);
     let mut audio_dsp_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 2);
     let mut last_meter_notify = Instant::now() - Duration::from_secs(1);
     let mut first_audio_reported = false;
     let mut rx_err: Option<String> = None;
     let mut rx_video_bytes: u64 = 0;
     let mut rx_bitrate_window_start = Instant::now();
+    let mut last_rx_video_at: Option<Instant> = None;
+    let mut last_rx_video_pts_us: Option<u64> = None;
     let mut last_activity_notify = Instant::now() - Duration::from_secs(1);
 
     loop {
@@ -1415,30 +1714,34 @@ async fn run_handshaked_session(
             tracing::info!(device = %device_name, "Disconnect requested for active session");
             break;
         }
-        let frame = match tokio::time::timeout(
-            Duration::from_secs(10),
-            read_frame_enc_async(&mut reader, &mut rx_cipher),
-        )
-        .await
-        {
-            Ok(Ok(f)) => {
-                if last_activity_notify.elapsed() >= Duration::from_millis(500) {
-                    last_activity_notify = Instant::now();
-                    let _ = proxy.send_event(AppEvent::SessionActivity);
-                }
-                f
-            }
-            Ok(Err(err)) => {
-                if !disconnect_flag.load(Ordering::Relaxed) {
-                    rx_err = Some(err);
-                }
+        let frame = tokio::select! {
+            _ = disconnect_notify.notified() => {
+                tracing::info!(device = %device_name, "Disconnect notified immediately");
                 break;
             }
-            Err(_) => {
-                if !disconnect_flag.load(Ordering::Relaxed) {
-                    rx_err = Some("connection timed out (no data for 10s)".to_string());
+            res = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_frame_enc_async(&mut reader, &mut rx_cipher),
+            ) => match res {
+                Ok(Ok(f)) => {
+                    if last_activity_notify.elapsed() >= Duration::from_millis(500) {
+                        last_activity_notify = Instant::now();
+                        let _ = proxy.send_event(AppEvent::SessionActivity);
+                    }
+                    f
                 }
-                break;
+                Ok(Err(err)) => {
+                    if !disconnect_flag.load(Ordering::Relaxed) {
+                        rx_err = Some(err);
+                    }
+                    break;
+                }
+                Err(_) => {
+                    if !disconnect_flag.load(Ordering::Relaxed) {
+                        rx_err = Some("connection timed out (no data for 10s)".to_string());
+                    }
+                    break;
+                }
             }
         };
         match (frame.header.channel, frame.header.msg_type) {
@@ -1571,12 +1874,14 @@ async fn run_handshaked_session(
                         match AudioDecoder::new(kind, cfg.channels, cfg.frame_samples as usize) {
                             Ok(dec) => {
                                 audio_decoder = Some(dec);
+                                audio_channels = cfg.channels.clamp(1, 2);
                                 if let Ok(mut g) = last_audio_codec.lock() {
                                     *g = Some(cfg.codec);
                                 }
                                 if let Ok(mut rec_g) = active_recorder.lock() {
                                     if let Some(rec) = rec_g.as_mut() {
                                         rec.set_audio_codec_if_unwritten(Some(cfg.codec));
+                                        rec.set_audio_channels_if_unwritten(audio_channels);
                                     }
                                 }
                                 audio_out.clear_buffers();
@@ -1618,24 +1923,34 @@ async fn run_handshaked_session(
                             };
                             match decoded_res {
                                 Ok(n) if n > 0 => {
+                                    let mono_samples: &[f32] = if audio_channels == 2
+                                        && audio_decode_buf.len() >= n * 2
+                                    {
+                                        audio_mono_buf.clear();
+                                        audio_mono_buf.reserve(n);
+                                        for ch_pair in audio_decode_buf[..n * 2].chunks_exact(2) {
+                                            audio_mono_buf.push((ch_pair[0] + ch_pair[1]) * 0.5);
+                                        }
+                                        &audio_mono_buf
+                                    } else {
+                                        &audio_decode_buf[..n.min(audio_decode_buf.len())]
+                                    };
                                     if dsp_state.is_screen_mirror() {
                                         // Screen Mirror internal system audio: bypass voice RNNoise / Noise Gate
                                         // and PC mic mute so muting the microphone never silences phone audio.
                                         if af.is_muted() {
                                             audio_meter.reset();
                                         } else {
-                                            audio_out.push_screen_audio_mono_unit(
-                                                &audio_decode_buf[..n],
-                                            );
+                                            audio_out.push_screen_audio_mono_unit(mono_samples);
                                         }
                                     } else if af.is_muted() {
                                         audio_dsp_buf.clear();
-                                        audio_dsp_buf.resize(n, 0.0);
+                                        audio_dsp_buf.resize(mono_samples.len(), 0.0);
                                         audio_meter.reset();
                                         audio_out.push_mono_unit(&audio_dsp_buf);
                                     } else {
                                         let meter = audio_dsp.process_mono_unit_into(
-                                            &audio_decode_buf[..n],
+                                            mono_samples,
                                             &mut audio_dsp_buf,
                                         );
                                         audio_meter.store(meter);
@@ -1783,16 +2098,37 @@ async fn run_handshaked_session(
                         }
                     }
                 }
-                let _ = decode_tx.send(DecodeJob::Config {
+                // Never block a Tokio worker thread on SyncSender::send; use try_send.
+                let cfg_job = DecodeJob::Config {
                     codec: cfg.codec,
                     width: cfg.width,
                     height: cfg.height,
                     csd: csd_vec,
-                });
+                };
+                if decode_tx.try_send(cfg_job).is_err() {
+                    drop_until_idr.store(true, Ordering::Release);
+                    let _ = tx_reply_tx.try_send(TxReply::RequestKeyframe(
+                        KeyframeReason::DecoderReset,
+                    ));
+                }
             }
             (ChannelId::Video, MSG_VIDEO_FRAME) => {
+                let now_rx = Instant::now();
                 let vf = VideoFramePayload::decode(&frame.payload)
                     .map_err(|e| format!("VideoFrame decode failed: {e}"))?;
+                if let Some(prev_rx) = last_rx_video_at {
+                    let dt_us = now_rx.duration_since(prev_rx).as_micros().min(u32::MAX as u128) as u32;
+                    let pts_dt_us = last_rx_video_pts_us
+                        .filter(|&p| vf.pts_us > p && vf.pts_us.saturating_sub(p) <= 2_000_000)
+                        .map(|p| (vf.pts_us - p) as u32)
+                        .unwrap_or(16_667);
+                    // True transport jitter = how much later than its encoder PTS spacing this frame arrived.
+                    // Static-screen pauses in Screen Mirror have large dt_us AND large pts_dt_us -> ~0 jitter!
+                    let jitter_us = dt_us.saturating_sub(pts_dt_us);
+                    frame_slot.record_rx_gap_us(dt_us, jitter_us, jitter_us > 14_000);
+                }
+                last_rx_video_at = Some(now_rx);
+                last_rx_video_pts_us = Some(vf.pts_us);
                 rx_video_bytes = rx_video_bytes.saturating_add(vf.annexb_au_bytes.len() as u64);
                 let elapsed = rx_bitrate_window_start.elapsed();
                 if elapsed >= Duration::from_millis(500) {
@@ -1809,13 +2145,20 @@ async fn run_handshaked_session(
                     }
                 }
                 if !dsp_state.is_audio_only() {
+                    let is_front = (vf.frame_flags & VIDEO_FRAME_FLAG_FRONT_CAM) != 0;
+                    let has_orient = !dsp_state.is_screen_mirror();
                     match decode_tx.try_send(DecodeJob::Frame {
                         au: vf.annexb_au_bytes,
                         pts_us: vf.pts_us,
                         is_idr,
+                        rot_deg: vf.rotation_deg,
+                        is_front,
+                        has_orient,
                     }) {
                         Ok(()) => {}
                         Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            tracing::warn!("Video decode queue full; dropping frames until next IDR");
+                            drop_until_idr.store(true, Ordering::Release);
                             let _ = tx_reply_tx.try_send(TxReply::RequestKeyframe(
                                 KeyframeReason::LossDetected,
                             ));
@@ -1896,8 +2239,10 @@ async fn run_handshaked_session(
             }
         }
     }
-    audio_meter.reset();
-    audio_out.clear_buffers();
+    if active_session_gen.load(Ordering::Acquire) == my_session_gen {
+        audio_meter.reset();
+        audio_out.clear_buffers();
+    }
     match rx_err {
         Some(err) => Err(err),
         None => Ok(()),
@@ -1926,8 +2271,9 @@ pub fn spawn_network_runtime(
                 .expect("Failed to create tokio runtime");
 
             rt.block_on(async move {
+                let current_listen_port = Arc::new(AtomicU16::new(listen_port));
                 let bind_addr = SocketAddr::from(([0, 0, 0, 0], listen_port));
-                let listener = match TcpListener::bind(bind_addr).await {
+                let mut listener = match TcpListener::bind(bind_addr).await {
                     Ok(l) => {
                         tracing::info!(%bind_addr, "GubCam TCP server listening");
                         push_status(
@@ -1960,18 +2306,29 @@ pub fn spawn_network_runtime(
 
                 let mut active_ctrl_tx: Option<mpsc::Sender<SessionControlMsg>> = None;
                 let mut active_disconnect = Arc::new(AtomicBool::new(false));
+                let mut active_disconnect_notify = Arc::new(tokio::sync::Notify::new());
+                let active_session_gen = Arc::new(AtomicU64::new(0));
+                let mut active_device_uuid: Option<String> = None;
+                let active_qr_token: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
                 let mut active_session_handle: Option<tokio::task::JoinHandle<()>> = None;
                 let mut active_adb_serial: Option<String> = None;
                 let scrcpy_active = Arc::new(AtomicBool::new(false));
                 let mut usb_connect_satisfied: Option<Arc<AtomicBool>> = None;
                 let (hs_tx, mut hs_rx) = mpsc::channel::<HandshakedSession>(8);
+                let (scrcpy_ready_tx, mut scrcpy_ready_rx) = mpsc::channel::<(
+                    u64,
+                    Arc<AtomicBool>,
+                    Arc<tokio::sync::Notify>,
+                    mpsc::Receiver<SessionControlMsg>,
+                    Result<(TcpStream, String, crate::scrcpy_host::AdbScrcpyGuard), String>,
+                )>(4);
 
                 // Spawn UDP LAN auto-discovery responder/beacon on port 51742.
-                tokio::spawn(run_lan_discovery_beacon(listen_port));
+                tokio::spawn(run_lan_discovery_beacon(current_listen_port.clone()));
 
                 // Spawn background USB `adb reverse` watcher so tapping Start on the phone
                 // connects over USB immediately without clicking Connect on PC first.
-                let usb_watcher = tokio::spawn(run_usb_reverse_watcher(listen_port));
+                let usb_watcher = tokio::spawn(run_usb_reverse_watcher(current_listen_port.clone()));
 
                 loop {
                     tokio::select! {
@@ -1982,10 +2339,18 @@ pub fn spawn_network_runtime(
                                         let _ = tx.try_send(SessionControlMsg::RequestKeyframe);
                                     }
                                 }
+                                NetCommand::SetQrToken(tok) => {
+                                    if let Ok(mut g) = active_qr_token.lock() {
+                                        *g = tok;
+                                    }
+                                }
                                 NetCommand::DisconnectActive => {
                                     let prev_tx = active_ctrl_tx.take();
                                     let prev_disc = active_disconnect.clone();
+                                    let prev_notify = active_disconnect_notify.clone();
                                     active_disconnect = Arc::new(AtomicBool::new(false));
+                                    active_disconnect_notify = Arc::new(tokio::sync::Notify::new());
+                                    active_device_uuid = None;
                                     active_adb_serial = None;
                                     scrcpy_active.store(false, Ordering::Release);
                                     audio_meter.reset();
@@ -1998,13 +2363,22 @@ pub fn spawn_network_runtime(
                                         tokio::spawn(async move {
                                             tokio::time::sleep(Duration::from_millis(260)).await;
                                             prev_disc.store(true, Ordering::Relaxed);
+                                            prev_notify.notify_waiters();
                                         });
                                     } else {
                                         prev_disc.store(true, Ordering::Relaxed);
+                                        prev_notify.notify_waiters();
                                     }
                                 }
                                 NetCommand::SendScrcpyTouch(ev) => {
                                     if let Some(tx) = &active_ctrl_tx {
+                                        // Reserve half of ctrl_tx strictly for discrete commands (TouchUp,
+                                        // StopRecording, SendMute, RemoteDisconnect) under backpressure.
+                                        if ev.action == core_proto::TouchAction::Move
+                                            && tx.capacity() < 32
+                                        {
+                                            continue;
+                                        }
                                         let _ = tx.try_send(SessionControlMsg::ScrcpyTouch(ev));
                                     }
                                 }
@@ -2086,8 +2460,12 @@ pub fn spawn_network_runtime(
                                         let _ = tx.try_send(SessionControlMsg::ScrcpySystem(
                                             SystemControlEvent::RemoteDisconnect,
                                         ));
+                                        // Give tx_task a short window to flush StopRecording & RemoteDisconnect
+                                        // before forcing immediate socket teardown.
+                                        tokio::time::sleep(Duration::from_millis(120)).await;
                                     }
                                     active_disconnect.store(true, Ordering::Release);
+                                    active_disconnect_notify.notify_waiters();
                                     if let Some(handle) = active_session_handle.take() {
                                         let _ = tokio::time::timeout(
                                             Duration::from_secs(2),
@@ -2121,8 +2499,57 @@ pub fn spawn_network_runtime(
                                         ));
                                     }
                                 }
+                                NetCommand::ChangeListenPort(new_port) => {
+                                    let active_port = current_listen_port.load(Ordering::Acquire);
+                                    if new_port == 0 {
+                                        let _ = proxy.send_event(AppEvent::ListenPortChanged {
+                                            port: active_port,
+                                            error: Some("Port must be between 1 and 65535".to_string()),
+                                        });
+                                        continue;
+                                    }
+                                    if new_port == active_port && listener.is_some() {
+                                        let _ = proxy.send_event(AppEvent::ListenPortChanged {
+                                            port: new_port,
+                                            error: None,
+                                        });
+                                        continue;
+                                    }
+                                    let new_bind = SocketAddr::from(([0, 0, 0, 0], new_port));
+                                    match TcpListener::bind(new_bind).await {
+                                        Ok(new_listener) => {
+                                            listener = Some(new_listener);
+                                            current_listen_port.store(new_port, Ordering::Release);
+                                            tracing::info!(port = new_port, "Rebound GubCam TCP server to new port");
+                                            if active_ctrl_tx.is_none()
+                                                && !scrcpy_active.load(Ordering::Acquire)
+                                            {
+                                                push_status(
+                                                    &proxy,
+                                                    StreamStatusUpdate {
+                                                        state: ConnectionState::Listening,
+                                                        device_name: "None".to_string(),
+                                                        transport: format!("TCP :{new_port}"),
+                                                        decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                        detail: format!("Listening on {new_bind}"),
+                                                    },
+                                                );
+                                            }
+                                            let _ = proxy.send_event(AppEvent::ListenPortChanged {
+                                                port: new_port,
+                                                error: None,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(%new_bind, error = %err, "Failed to rebind TCP listener");
+                                            let _ = proxy.send_event(AppEvent::ListenPortChanged {
+                                                port: active_port,
+                                                error: Some(err.to_string()),
+                                            });
+                                        }
+                                    }
+                                }
                                 NetCommand::ConnectScrcpyAdb {
-                                    wireless_addr,
                                     max_size,
                                     fps,
                                     audio,
@@ -2148,78 +2575,33 @@ pub fn spawn_network_runtime(
                                             SystemControlEvent::RemoteDisconnect,
                                         ));
                                     }
-                                    let prev_disc = active_disconnect.clone();
-                                    // Abort old socket immediately so upgrade stays smoothly on "Connecting screen…"
-                                    prev_disc.store(true, Ordering::Relaxed);
+                                    active_disconnect.store(true, Ordering::Relaxed);
+                                    active_disconnect_notify.notify_waiters();
+                                    let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     let disc = Arc::new(AtomicBool::new(false));
+                                    let disc_notify = Arc::new(tokio::sync::Notify::new());
                                     active_disconnect = disc.clone();
+                                    active_disconnect_notify = disc_notify.clone();
                                     let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                                     active_ctrl_tx = Some(ctrl_tx);
+                                    active_adb_serial = None;
+                                    active_device_uuid = None;
 
-                                    let slot = frame_slot.clone();
-                                    let out = audio_out.clone();
-                                    let meter = audio_meter.clone();
-                                    let dsp = dsp_state.clone();
-                                    let pxy = proxy.clone();
-                                    match crate::scrcpy_host::connect_scrcpy_adb(wireless_addr, max_size, fps, audio, use_hevc).await {
-                                        Ok((stream, serial, adb_guard)) => {
-                                            active_adb_serial = Some(serial.clone());
-                                            scrcpy_active.store(true, Ordering::Release);
-                                            let scrcpy_flag = scrcpy_active.clone();
-                                            let disc_check = disc.clone();
-                                            active_session_handle = Some(tokio::spawn(async move {
-                                                let _guard = adb_guard;
-                                                let peer = stream.peer_addr().unwrap_or_else(|_| {
-                                                    SocketAddr::from(([127, 0, 0, 1], crate::scrcpy_host::DEFAULT_SCRCPY_FORWARD_PORT))
-                                                });
-                                                let label = format!("ADB scrcpy ({serial})");
-                                                let res = handle_client_session(
-                                                    stream,
-                                                    peer,
-                                                    &label,
-                                                    slot,
-                                                    out,
-                                                    meter,
-                                                    dsp,
-                                                    pxy.clone(),
-                                                    ctrl_rx,
-                                                    disc,
-                                                )
-                                                .await;
-                                                scrcpy_flag.store(false, Ordering::Release);
-                                                if !disc_check.load(Ordering::Relaxed) {
-                                                    push_status(
-                                                        &pxy,
-                                                        StreamStatusUpdate {
-                                                            state: ConnectionState::Listening,
-                                                            device_name: "None".to_string(),
-                                                            transport: format!("TCP :{listen_port}"),
-                                                            decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                            detail: match res {
-                                                                Ok(()) => "scrcpy closed".to_string(),
-                                                                Err(err) => format!("scrcpy closed: {err}"),
-                                                            },
-                                                        },
-                                                    );
-                                                }
-                                            }));
-                                        }
-                                        Err(err) => {
-                                            active_adb_serial = None;
-                                            scrcpy_active.store(false, Ordering::Release);
-                                            tracing::warn!(error = %err, "ADB scrcpy launch failed");
-                                            push_status(
-                                                &pxy,
-                                                StreamStatusUpdate {
-                                                    state: ConnectionState::Error,
-                                                    device_name: "None".to_string(),
-                                                    transport: "ADB scrcpy".to_string(),
-                                                    decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                    detail: err,
-                                                },
-                                            );
-                                        }
-                                    }
+                                    // Run blocking ADB scrcpy connect off the main select! loop so
+                                    // Shutdown / DisconnectActive / StopRecording stay instant.
+                                    let ready_tx = scrcpy_ready_tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = crate::scrcpy_host::connect_scrcpy_adb(
+                                            max_size,
+                                            fps,
+                                            audio,
+                                            use_hevc,
+                                        )
+                                        .await;
+                                        let _ = ready_tx
+                                            .send((my_gen, disc, disc_notify, ctrl_rx, res))
+                                            .await;
+                                    });
                                 }
                                 NetCommand::SetOperatingMode { mode, use_opus } => {
                                     let is_scr = mode == OperatingMode::ScreenMirror;
@@ -2306,22 +2688,29 @@ pub fn spawn_network_runtime(
                                     let meter = audio_meter.clone();
                                     let dsp = dsp_state.clone();
                                     let pxy = proxy.clone();
-                                    let prev_disc = active_disconnect.clone();
-                                    prev_disc.store(true, Ordering::Relaxed);
+                                    active_disconnect.store(true, Ordering::Relaxed);
+                                    active_disconnect_notify.notify_waiters();
+                                    let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     let disc = Arc::new(AtomicBool::new(false));
+                                    let disc_notify = Arc::new(tokio::sync::Notify::new());
                                     active_disconnect = disc.clone();
+                                    active_disconnect_notify = disc_notify.clone();
                                     let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                                     active_ctrl_tx = Some(ctrl_tx);
                                     active_adb_serial = None;
+                                    active_device_uuid = None;
                                     scrcpy_active.store(false, Ordering::Release);
 
                                     let satisfied = Arc::new(AtomicBool::new(false));
                                     usb_connect_satisfied = Some(satisfied.clone());
+                                    let sess_gen = active_session_gen.clone();
+                                    let qr_tok = active_qr_token.clone();
+                                    let active_port = current_listen_port.load(Ordering::Acquire);
 
                                     active_session_handle = Some(tokio::spawn(async move {
                                         match connect_usb_adb(
                                             DEFAULT_ADB_FORWARD_PORT,
-                                            listen_port,
+                                            active_port,
                                             mode,
                                             satisfied,
                                         )
@@ -2347,6 +2736,10 @@ pub fn spawn_network_runtime(
                                                     pxy.clone(),
                                                     ctrl_rx,
                                                     disc,
+                                                    disc_notify,
+                                                    sess_gen,
+                                                    my_gen,
+                                                    qr_tok,
                                                 )
                                                 .await;
                                                 let was_aborted = disc_check.load(Ordering::Relaxed);
@@ -2384,21 +2777,123 @@ pub fn spawn_network_runtime(
                                 }
                             }
                         }
+                        Some((my_gen, disc, disc_notify, ctrl_rx, res)) = scrcpy_ready_rx.recv() => {
+                            if active_session_gen.load(Ordering::Acquire) != my_gen || disc.load(Ordering::Relaxed) {
+                                tracing::info!(my_gen, "Discarding stale ADB scrcpy connect result");
+                                continue;
+                            }
+                            match res {
+                                Ok((stream, serial, adb_guard)) => {
+                                    active_adb_serial = Some(serial.clone());
+                                    scrcpy_active.store(true, Ordering::Release);
+                                    let scrcpy_flag = scrcpy_active.clone();
+                                    let disc_check = disc.clone();
+                                    let slot = frame_slot.clone();
+                                    let out = audio_out.clone();
+                                    let meter = audio_meter.clone();
+                                    let dsp = dsp_state.clone();
+                                    let pxy = proxy.clone();
+                                    let sess_gen = active_session_gen.clone();
+                                    let qr_tok = active_qr_token.clone();
+                                    let port_for_status = current_listen_port.clone();
+                                    active_session_handle = Some(tokio::spawn(async move {
+                                        let _guard = adb_guard;
+                                        let peer = stream.peer_addr().unwrap_or_else(|_| {
+                                            SocketAddr::from(([127, 0, 0, 1], crate::scrcpy_host::DEFAULT_SCRCPY_FORWARD_PORT))
+                                        });
+                                        let label = format!("ADB scrcpy ({serial})");
+                                        let res = handle_client_session(
+                                            stream,
+                                            peer,
+                                            &label,
+                                            slot,
+                                            out,
+                                            meter,
+                                            dsp,
+                                            pxy.clone(),
+                                            ctrl_rx,
+                                            disc,
+                                            disc_notify,
+                                            sess_gen,
+                                            my_gen,
+                                            qr_tok,
+                                        )
+                                        .await;
+                                        scrcpy_flag.store(false, Ordering::Release);
+                                        if !disc_check.load(Ordering::Relaxed) {
+                                            let p = port_for_status.load(Ordering::Acquire);
+                                            push_status(
+                                                &pxy,
+                                                StreamStatusUpdate {
+                                                    state: ConnectionState::Listening,
+                                                    device_name: "None".to_string(),
+                                                    transport: format!("TCP :{p}"),
+                                                    decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                    detail: match res {
+                                                        Ok(()) => "scrcpy closed".to_string(),
+                                                        Err(err) => format!("scrcpy closed: {err}"),
+                                                    },
+                                                },
+                                            );
+                                        }
+                                    }));
+                                }
+                                Err(err) => {
+                                    active_ctrl_tx = None;
+                                    active_adb_serial = None;
+                                    scrcpy_active.store(false, Ordering::Release);
+                                    tracing::warn!(error = %err, "ADB scrcpy launch failed");
+                                    push_status(
+                                        &proxy,
+                                        StreamStatusUpdate {
+                                            state: ConnectionState::Error,
+                                            device_name: "None".to_string(),
+                                            transport: "ADB scrcpy".to_string(),
+                                            decoder_backend: "OpenH264 (CPU)".to_string(),
+                                            detail: err,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         Some(hs) = hs_rx.recv() => {
                             if scrcpy_active.load(Ordering::Acquire) {
                                 tracing::info!(peer = %hs.peer, "Ignoring completed app handshake while ADB scrcpy is active");
                                 continue;
                             }
+                            // Prevent unauthenticated LAN peers from hijacking an active session
+                            // from a different device UUID.
+                            let same_device = active_device_uuid
+                                .as_deref()
+                                .is_some_and(|u| u == hs.client_hello.device_uuid);
+                            let session_alive = active_ctrl_tx
+                                .as_ref()
+                                .is_some_and(|tx| !tx.is_closed());
+                            if session_alive
+                                && !same_device
+                                && !hs.peer.ip().is_loopback()
+                                && !hs.qr_authenticated
+                            {
+                                tracing::warn!(
+                                    peer = %hs.peer,
+                                    incoming_uuid = %hs.client_hello.device_uuid,
+                                    "Rejecting unauthenticated LAN peer while another device is active"
+                                );
+                                continue;
+                            }
                             if let Some(flag) = &usb_connect_satisfied {
                                 flag.store(true, Ordering::Release);
                             }
-                            // Only replace the existing session AFTER the new peer completes handshake.
-                            // Never send RemoteDisconnect on reconnect; just abort the stale socket!
                             active_disconnect.store(true, Ordering::Relaxed);
+                            active_disconnect_notify.notify_waiters();
+                            let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             let disc = Arc::new(AtomicBool::new(false));
+                            let disc_notify = Arc::new(tokio::sync::Notify::new());
                             active_disconnect = disc.clone();
+                            active_disconnect_notify = disc_notify.clone();
                             let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                             active_ctrl_tx = Some(ctrl_tx);
+                            active_device_uuid = Some(hs.client_hello.device_uuid.clone());
                             active_adb_serial = None;
                             scrcpy_active.store(false, Ordering::Release);
 
@@ -2414,6 +2909,8 @@ pub fn spawn_network_runtime(
                                 "TCP"
                             };
                             let disc_check = disc.clone();
+                            let sess_gen = active_session_gen.clone();
+                            let port_for_status = current_listen_port.clone();
                             active_session_handle = Some(tokio::spawn(async move {
                                 let res = run_handshaked_session(
                                     hs,
@@ -2425,11 +2922,15 @@ pub fn spawn_network_runtime(
                                     pxy.clone(),
                                     ctrl_rx,
                                     disc,
+                                    disc_notify,
+                                    sess_gen,
+                                    my_gen,
                                 )
                                 .await;
                                 if disc_check.load(Ordering::Relaxed) {
                                     return;
                                 }
+                                let p = port_for_status.load(Ordering::Acquire);
                                 match res {
                                     Ok(()) => {
                                         push_status(
@@ -2437,9 +2938,9 @@ pub fn spawn_network_runtime(
                                             StreamStatusUpdate {
                                                 state: ConnectionState::Listening,
                                                 device_name: "None".to_string(),
-                                                transport: format!("TCP :{listen_port}"),
+                                                transport: format!("TCP :{p}"),
                                                 decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                detail: format!("Session closed; listening on :{listen_port}"),
+                                                detail: format!("Session closed; listening on :{p}"),
                                             },
                                         );
                                     }
@@ -2450,7 +2951,7 @@ pub fn spawn_network_runtime(
                                             StreamStatusUpdate {
                                                 state: ConnectionState::Listening,
                                                 device_name: "None".to_string(),
-                                                transport: format!("TCP :{listen_port}"),
+                                                transport: format!("TCP :{p}"),
                                                 decoder_backend: "OpenH264 (CPU)".to_string(),
                                                 detail: format!("Waiting (last error: {err})"),
                                             },
@@ -2474,10 +2975,11 @@ pub fn spawn_network_runtime(
                                     }
                                     tracing::info!(%peer, "Accepted incoming TCP connection");
                                     let tx_hs = hs_tx.clone();
+                                    let qr_tok = active_qr_token.clone();
                                     tokio::spawn(async move {
                                         match tokio::time::timeout(
                                             Duration::from_secs(5),
-                                            perform_server_handshake(stream, peer),
+                                            perform_server_handshake(stream, peer, qr_tok),
                                         )
                                         .await
                                         {
@@ -2593,7 +3095,7 @@ pub fn stop_bundled_adb_server_if_used() {
 
 /// Periodically broadcasts `GUBCAM_DISC_V1|<host>|<port>|<ips>` on UDP 51742 and
 /// responds immediately to `GUBCAM_PROBE_V1` packets from Android devices on the LAN.
-async fn run_lan_discovery_beacon(listen_port: u16) {
+async fn run_lan_discovery_beacon(listen_port: Arc<AtomicU16>) {
     use tokio::net::UdpSocket;
 
     let bind = SocketAddr::from(([0, 0, 0, 0], DEFAULT_DISCOVERY_PORT));
@@ -2607,7 +3109,8 @@ async fn run_lan_discovery_beacon(listen_port: u16) {
     let build_beacon = move || -> Vec<u8> {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "GubCam-PC".to_string());
         let ips = crate::m3e_ui::qr::detect_local_ipv4_list().join(",");
-        format!("GUBCAM_DISC_V1|{host}|{listen_port}|{ips}").into_bytes()
+        let port = listen_port.load(Ordering::Acquire);
+        format!("GUBCAM_DISC_V1|{host}|{port}|{ips}").into_bytes()
     };
 
     let broadcast_addr = SocketAddr::from(([255, 255, 255, 255], DEFAULT_DISCOVERY_PORT));
@@ -2635,9 +3138,10 @@ async fn run_lan_discovery_beacon(listen_port: u16) {
 
 /// Silently runs `adb -s <serial> reverse tcp:<listen_port> tcp:<listen_port>` for the
 /// first authorized device, if any. Errors are ignored (no popup/spam when unplugged).
-async fn run_usb_reverse_watcher(listen_port: u16) {
+async fn run_usb_reverse_watcher(listen_port: Arc<AtomicU16>) {
     use std::collections::HashSet;
     let mut reversed_serials: HashSet<String> = HashSet::new();
+    let mut last_port = listen_port.load(Ordering::Acquire);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2646,9 +3150,14 @@ async fn run_usb_reverse_watcher(listen_port: u16) {
         if ADB_SHUTTING_DOWN.load(Ordering::Acquire) {
             break;
         }
+        let active_port = listen_port.load(Ordering::Acquire);
+        if active_port != last_port {
+            reversed_serials.clear();
+            last_port = active_port;
+        }
         let prev = reversed_serials.clone();
         if let Ok(updated) = tokio::task::spawn_blocking(move || {
-            sync_adb_reverse_for_online_devices(listen_port, prev)
+            sync_adb_reverse_for_online_devices(active_port, prev)
         })
         .await
         {
@@ -2834,13 +3343,14 @@ pub async fn connect_usb_adb(
                 &format!("tcp:{local_port}"),
                 "localabstract:gubcam_stream",
             ])
-            .output()
-            .map_err(|e| format!("Failed to run adb forward: {e}"))?;
-        if !fwd.status.success() {
-            return Err(format!(
-                "adb forward failed: {}",
-                String::from_utf8_lossy(&fwd.stderr).trim()
-            ));
+            .output();
+        let fwd_ok = match &fwd {
+            Ok(out) => out.status.success(),
+            Err(_) => false,
+        };
+        if !fwd_ok {
+            // Non-fatal: adb reverse on listen_port may still succeed (e.g. Hyper-V reserved ports).
+            tracing::warn!(%serial, local_port, "adb forward failed; relying on adb reverse");
         }
 
         tracing::info!(%serial, mode = mode_arg, "Launching GubCam Android via USB ADB intent");
@@ -2890,7 +3400,7 @@ pub async fn connect_usb_adb(
             let mut probe = [0u8; 2];
             if matches!(
                 tokio::time::timeout(Duration::from_millis(150), stream.peek(&mut probe)).await,
-                Ok(Ok(n)) if n >= 2
+                Ok(Ok(n)) if n >= 1
             ) {
                 tracing::info!(%serial, %addr, attempt, "Connected to Android over USB ADB forward");
                 return Ok(UsbConnectOutcome::ForwardStream(stream, serial));

@@ -22,8 +22,9 @@ pub use control::{
     MSG_SET_OPERATING_MODE_ACK, MSG_SET_OPERATING_MODE_REQ,
 };
 pub use crypto::{
-    random_nonce16, EphemeralKeypair, RxCipher, SessionCipher, SessionRole, TxCipher,
-    AEAD_NONCE_COUNTER_LEN, AEAD_TAG_LEN, ENCRYPTED_OVERHEAD,
+    compute_auth_proof, random_nonce16, verify_auth_proof, EphemeralKeypair, RxCipher,
+    SessionCipher, SessionRole, Sha256Digest, TxCipher, AEAD_NONCE_COUNTER_LEN, AEAD_TAG_LEN,
+    ENCRYPTED_OVERHEAD,
 };
 pub use frame::{
     read_frame, write_frame, ChannelId, Frame, FrameFlags, FrameHeader, ProtoError, FRAME_MAGIC,
@@ -50,8 +51,9 @@ pub use telemetry::{
 pub use video::{
     contains_idr_nal, extract_sps_pps, split_annexb_nals, ColorSpace, KeyframeReason,
     VideoConfigPayload, VideoFeedbackPayload, VideoFramePayload, MSG_VIDEO_CONFIG,
-    MSG_VIDEO_FEEDBACK, MSG_VIDEO_FRAME, VIDEO_CONFIG_HEADER_LEN, VIDEO_FRAME_FLAG_IDR,
-    VIDEO_FRAME_FLAG_MIRROR_X, VIDEO_FRAME_FLAG_MIRROR_Y, VIDEO_FRAME_HEADER_LEN,
+    MSG_VIDEO_FEEDBACK, MSG_VIDEO_FRAME, VIDEO_CONFIG_HEADER_LEN, VIDEO_FRAME_FLAG_FRONT_CAM,
+    VIDEO_FRAME_FLAG_IDR, VIDEO_FRAME_FLAG_MIRROR_X, VIDEO_FRAME_FLAG_MIRROR_Y,
+    VIDEO_FRAME_HEADER_LEN,
 };
 
 pub fn protocol_banner() -> &'static str {

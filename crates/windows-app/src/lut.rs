@@ -11,6 +11,10 @@ pub struct Lut3D {
     pub title: String,
     pub size: u32,
     pub data_rgba8: Vec<u8>,
+    /// Input RGB domain minimum per `.cube` spec (`DOMAIN_MIN`).
+    pub domain_min: [f32; 3],
+    /// Input RGB domain maximum per `.cube` spec (`DOMAIN_MAX`).
+    pub domain_max: [f32; 3],
 }
 
 /// Built-in procedural color grading LUT presets.
@@ -75,6 +79,8 @@ impl Lut3D {
             title: "Identity".to_string(),
             size,
             data_rgba8: data,
+            domain_min: [0.0, 0.0, 0.0],
+            domain_max: [1.0, 1.0, 1.0],
         }
     }
 
@@ -114,6 +120,8 @@ impl Lut3D {
             title: preset.label_en().to_string(),
             size,
             data_rgba8: data,
+            domain_min: [0.0, 0.0, 0.0],
+            domain_max: [1.0, 1.0, 1.0],
         }
     }
 
@@ -222,20 +230,13 @@ impl Lut3D {
             ));
         }
 
-        let span = [
-            (domain_max[0] - domain_min[0]).max(1e-6),
-            (domain_max[1] - domain_min[1]).max(1e-6),
-            (domain_max[2] - domain_min[2]).max(1e-6),
-        ];
-
+        // Per Adobe .cube spec, DOMAIN_MIN/DOMAIN_MAX describe the INPUT RGB domain,
+        // while table entries themselves are output RGB values in [0.0, 1.0].
         let mut data_rgba8 = Vec::with_capacity(expected * 4);
         for [r, g, b] in raw_entries {
-            let nr = (r - domain_min[0]) / span[0];
-            let ng = (g - domain_min[1]) / span[1];
-            let nb = (b - domain_min[2]) / span[2];
-            data_rgba8.push(to_u8(nr));
-            data_rgba8.push(to_u8(ng));
-            data_rgba8.push(to_u8(nb));
+            data_rgba8.push(to_u8(r));
+            data_rgba8.push(to_u8(g));
+            data_rgba8.push(to_u8(b));
             data_rgba8.push(255);
         }
 
@@ -243,6 +244,8 @@ impl Lut3D {
             title,
             size,
             data_rgba8,
+            domain_min,
+            domain_max,
         })
     }
 }
@@ -404,6 +407,31 @@ LUT_3D_SIZE 2
                 }
             }
         }
+    }
+
+    #[test]
+    fn cube_domain_min_max_preserved_without_rescaling_output() {
+        let cube = "\
+TITLE \"Legal Domain\"
+LUT_3D_SIZE 2
+DOMAIN_MIN 0.0625 0.0625 0.0625
+DOMAIN_MAX 0.9375 0.9375 0.9375
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+        let lut = Lut3D::parse_cube(cube).expect("parse should succeed");
+        assert!((lut.domain_min[0] - 0.0625).abs() < 1e-5);
+        assert!((lut.domain_max[0] - 0.9375).abs() < 1e-5);
+        // Output table values remain unscaled [0..1] -> [0, 255]
+        assert_eq!(&lut.data_rgba8[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&lut.data_rgba8[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&lut.data_rgba8[28..32], &[255, 255, 255, 255]);
     }
 
     #[test]

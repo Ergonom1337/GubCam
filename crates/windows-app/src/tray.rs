@@ -24,11 +24,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, GWLP_USERDATA, HICON, HWND_MESSAGE,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, GWLP_USERDATA, HICON,
     ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -46,6 +46,8 @@ const MENU_ID_QUIT: usize = 1005;
 
 struct TrayWndContext {
     proxy: EventLoopProxy<AppEvent>,
+    hicon: HICON,
+    wm_taskbar_created: u32,
 }
 
 /// Lifecycle handle for the native Windows System Tray icon & menu thread.
@@ -126,17 +128,19 @@ fn run_tray_thread(
     let atom = unsafe { RegisterClassW(&wc) };
     let registered_class = atom != 0;
 
+    // Use a hidden top-level WS_OVERLAPPED window (not HWND_MESSAGE) so SetForegroundWindow()
+    // succeeds for menu auto-dismiss and Explorer broadcasts TaskbarCreated on restart.
     let hwnd = match unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
             w!("GubCamTrayHost"),
-            WINDOW_STYLE(0),
+            WS_OVERLAPPED,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(hinst),
             None,
@@ -149,23 +153,15 @@ fn run_tray_thread(
                     let _ = UnregisterClassW(class_name, Some(hinst));
                 }
             }
-            let _ = ready_tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {e}")));
+            let _ = ready_tx.send(Err(format!("CreateWindowExW(tray host) failed: {e}")));
             return;
         }
     };
-
-    let ctx_box = Box::new(TrayWndContext { proxy });
-    let ctx_ptr = Box::into_raw(ctx_box);
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-    }
 
     let hicon = match create_gubcam_tray_icon(accent_rgb) {
         Ok(icon) => icon,
         Err(err) => {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ctx_ptr));
                 let _ = DestroyWindow(hwnd);
                 if registered_class {
                     let _ = UnregisterClassW(class_name, Some(hinst));
@@ -175,6 +171,17 @@ fn run_tray_thread(
             return;
         }
     };
+
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let ctx_box = Box::new(TrayWndContext {
+        proxy,
+        hicon,
+        wm_taskbar_created,
+    });
+    let ctx_ptr = Box::into_raw(ctx_box);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+    }
 
     let mut nid = build_notify_icon_data(hwnd, hicon);
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
@@ -272,7 +279,8 @@ fn create_gubcam_tray_icon(_accent_rgb: [u8; 3]) -> Result<HICON, String> {
     };
     blit_embedded_icon_bgra(pixels, SIZE as usize);
 
-    let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, None) };
+    let mask_bits = [0u8; (SIZE * SIZE / 8) as usize];
+    let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr().cast())) };
     if hbm_mask.is_invalid() {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbm_color.0));
@@ -488,6 +496,17 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWndContext;
+            if !ptr.is_null() {
+                let ctx = &*ptr;
+                if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
+                    let nid = build_notify_icon_data(hwnd, ctx.hicon);
+                    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }

@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 
 !define APP_NAME "GubCam"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.1"
+  !define APP_VERSION "0.1.2"
 !endif
 !define APP_PUBLISHER "GubCam Developers"
 !define APP_EXE "GubCam.exe"
@@ -37,7 +37,8 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !define MUI_UNICON "..\assets\gubcam.ico"
 !define MUI_WELCOMEPAGE_TITLE_3LINES
 !define MUI_FINISHPAGE_NOAUTOCLOSE
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAsUser
 !define MUI_FINISHPAGE_RUN_TEXT "$(DESC_RUN_APP)"
 
 ; Pages
@@ -90,11 +91,11 @@ Function .onInit
   ${If} ${RunningX64}
     SetRegView 64
   ${EndIf}
-  ; Stop running instance before upgrade / reinstall
-  nsExec::ExecToLog 'taskkill.exe /IM "${APP_EXE}" /T'
-  Sleep 400
-  nsExec::ExecToLog 'taskkill.exe /F /IM "${APP_EXE}" /T'
-  Sleep 200
+FunctionEnd
+
+; Launch GubCam de-elevated via explorer.exe so Drag-and-Drop (WM_DROPFILES) works under UIPI.
+Function LaunchAsUser
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
 Function un.onInit
@@ -109,6 +110,14 @@ FunctionEnd
 Section "$(SEC_CORE_TITLE)" SecCore
   SectionIn RO
 
+  ; Stop running instance right before replacing files (after user consent)
+  nsExec::ExecToLog 'taskkill.exe /IM "${APP_EXE}" /T'
+  Pop $R0
+  Sleep 400
+  nsExec::ExecToLog 'taskkill.exe /F /IM "${APP_EXE}" /T'
+  Pop $R0
+  Sleep 200
+
   SetOutPath "$INSTDIR"
   File "..\dist\windows\${APP_EXE}"
   ; Clean up any previous deferred-delete backups
@@ -122,33 +131,32 @@ Section "$(SEC_CORE_TITLE)" SecCore
     IfFileExists "$INSTDIR\${VCAM_DLL}" 0 vcam_copy_ready
       DetailPrint "Stopping Windows Camera Frame Server to release ${VCAM_DLL}..."
       nsExec::ExecToLog 'sc.exe stop FrameServer'
+      Pop $R0
       Sleep 1500
       Delete "$INSTDIR\${VCAM_DLL}"
       IfFileExists "$INSTDIR\${VCAM_DLL}" 0 vcam_copy_ready
         ; Windows allows renaming an in-use DLL in the same directory even when held by Discord/OBS
         DetailPrint "${VCAM_DLL} is still in use; moving aside for replacement..."
-        Rename "$INSTDIR\${VCAM_DLL}" "$INSTDIR\${VCAM_DLL}.old"
-        IfFileExists "$INSTDIR\${VCAM_DLL}" 0 vcam_mark_old1
-          Rename "$INSTDIR\${VCAM_DLL}" "$INSTDIR\${VCAM_DLL}.old2"
-          IfFileExists "$INSTDIR\${VCAM_DLL}" 0 vcam_mark_old2
-            Rename "$INSTDIR\${VCAM_DLL}" "$INSTDIR\${VCAM_DLL}.old3"
-            Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old3"
-            Goto vcam_copy_ready
-        vcam_mark_old2:
-          Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old2"
-          Goto vcam_copy_ready
-        vcam_mark_old1:
-          Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old"
+        StrCpy $R1 1
+        vcam_rename_loop:
+          IfFileExists "$INSTDIR\${VCAM_DLL}.old$R1" 0 vcam_rename_try
+            IntOp $R1 $R1 + 1
+            Goto vcam_rename_loop
+        vcam_rename_try:
+          Rename "$INSTDIR\${VCAM_DLL}" "$INSTDIR\${VCAM_DLL}.old$R1"
+          Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old$R1"
   vcam_copy_ready:
   File "..\dist\windows\${VCAM_DLL}"
   File "..\dist\windows\gubcam-agent.jar"
   ; Stop lingering ADB daemon holding adb.exe / AdbWin*.dll open during reinstall/upgrade
   IfFileExists "$INSTDIR\adb.exe" 0 adb_copy_ready
     nsExec::ExecToLog '"$INSTDIR\adb.exe" kill-server'
+    Pop $R0
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 adb_copy_ready
       nsExec::ExecToLog 'taskkill.exe /F /IM adb.exe'
+      Pop $R0
       Sleep 400
       Delete "$INSTDIR\adb.exe"
   adb_copy_ready:
@@ -197,14 +205,19 @@ Section "$(SEC_VCAM_TITLE)" SecVCam
   StrCpy $1 "$0\vcam_ring.shm"
   SetShellVarContext current
 
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { param([string]$$p, [long]$$len) $$fs=[IO.File]::Open($$p,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite); $$fs.SetLength($$len); $$fs.Dispose() }" "$1" ${RING_TOTAL_BYTES}'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { param([string]$$p, [long]$$len) $$fs = $$null; try { $$fs=[IO.File]::Open($$p,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite); if ($$fs.Length -ne $$len) { $$fs.SetLength($$len) } } finally { if ($$null -ne $$fs) { $$fs.Dispose() } } }" "$1" ${RING_TOTAL_BYTES}'
+  Pop $R0
 
   ; Grant ACLs for Session 0 LOCAL SERVICE (*S-1-5-19), ALL APPLICATION PACKAGES (*S-1-15-2-1),
   ; INTERACTIVE (*S-1-5-4), and Users (*S-1-5-32-545) so FrameServer and apps can load/map VCam IPC
   nsExec::ExecToLog 'icacls.exe "$INSTDIR\${VCAM_DLL}" /grant "*S-1-5-19:(RX)" "*S-1-15-2-1:(RX)" "*S-1-5-32-545:(RX)"'
+  Pop $R0
   nsExec::ExecToLog 'icacls.exe "$3" /grant "*S-1-5-19:(RX)" "*S-1-15-2-1:(RX)"'
+  Pop $R0
   nsExec::ExecToLog 'icacls.exe "$0" /grant "*S-1-5-19:(OI)(CI)M" "*S-1-5-4:(OI)(CI)M" "*S-1-5-32-545:(OI)(CI)M" "*S-1-15-2-1:(OI)(CI)R"'
+  Pop $R0
   nsExec::ExecToLog 'icacls.exe "$1" /grant "*S-1-5-19:(M)" "*S-1-5-4:(M)" "*S-1-5-32-545:(M)" "*S-1-15-2-1:(R)"'
+  Pop $R0
 
   WriteRegStr HKLM "${REG_VCAM_KEY}" "RingPath" "$1"
   WriteRegStr HKLM "${REG_VCAM_KEY}" "DllPath" "$INSTDIR\${VCAM_DLL}"
@@ -221,6 +234,7 @@ SectionEnd
 ; Section 3: Start Menu & Desktop Shortcuts
 ; ---------------------------------------------------------------------------
 Section "$(SEC_SHORTCUTS_TITLE)" SecShortcuts
+  SetOutPath "$INSTDIR"
   SetShellVarContext all
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
@@ -250,20 +264,30 @@ SectionEnd
 Section "Uninstall"
   ; 1. Stop running GubCam (including tray)
   nsExec::ExecToLog 'taskkill.exe /IM "${APP_EXE}" /T'
+  Pop $R0
   Sleep 400
   nsExec::ExecToLog 'taskkill.exe /F /IM "${APP_EXE}" /T'
+  Pop $R0
   Sleep 200
 
-  ; 2. Deregister windows_vcam.dll ONLY if installed by this installer
-  ReadRegDWORD $0 HKLM "${REG_INSTALLER_KEY}" "VCamInstalled"
-  ${If} $0 == 1
+  ; 2. Stop FrameServer first so windows_vcam.dll and vcam_ring.shm can be removed cleanly
+  IfFileExists "$INSTDIR\${VCAM_DLL}" 0 +2
     nsExec::ExecToLog 'regsvr32.exe /u /s "$INSTDIR\${VCAM_DLL}"'
-    DeleteRegKey HKLM "${REG_VCAM_KEY}"
-    SetShellVarContext all
-    RMDir /r "$APPDATA\GubCam\ipc"
-    RMDir "$APPDATA\GubCam"
-    SetShellVarContext current
-  ${EndIf}
+    Pop $R0
+  nsExec::ExecToLog 'sc.exe stop FrameServer'
+  Pop $R0
+  Sleep 1000
+
+  ; Always remove VCam registry keys and IPC ring (even if a prior install failed mid-way)
+  DeleteRegKey HKLM "SOFTWARE\Classes\CLSID\${VCAM_CLSID}"
+  DeleteRegKey HKLM "${REG_VCAM_KEY}"
+  SetShellVarContext all
+  Delete "$APPDATA\GubCam\ipc\vcam_ring.shm"
+  IfFileExists "$APPDATA\GubCam\ipc\vcam_ring.shm" 0 +2
+    Delete /REBOOTOK "$APPDATA\GubCam\ipc\vcam_ring.shm"
+  RMDir /r "$APPDATA\GubCam\ipc"
+  RMDir "$APPDATA\GubCam"
+  SetShellVarContext current
 
   ; 3. Remove autostart & shortcuts
   DeleteRegValue HKCU "${REG_RUN_KEY}" "${APP_NAME}"
@@ -272,20 +296,17 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
   SetShellVarContext current
 
-  ; 5. Remove installed files & folder (stop FrameServer if it still holds windows_vcam.dll)
+  ; 4. Remove installed files & folder
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${VCAM_DLL}"
   IfFileExists "$INSTDIR\${VCAM_DLL}" 0 un_vcam_removed
-    DetailPrint "Stopping Windows Camera Frame Server to release ${VCAM_DLL}..."
-    nsExec::ExecToLog 'sc.exe stop FrameServer'
-    Sleep 1500
-    Delete "$INSTDIR\${VCAM_DLL}"
-    IfFileExists "$INSTDIR\${VCAM_DLL}" 0 un_vcam_removed
-      Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}"
-      RMDir /REBOOTOK "$INSTDIR"
+    Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}"
+    RMDir /REBOOTOK "$INSTDIR"
   un_vcam_removed:
   Delete "$INSTDIR\${VCAM_DLL}.old"
   Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old"
+  Delete "$INSTDIR\${VCAM_DLL}.old1"
+  Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old1"
   Delete "$INSTDIR\${VCAM_DLL}.old2"
   Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old2"
   Delete "$INSTDIR\${VCAM_DLL}.old3"
@@ -293,14 +314,18 @@ Section "Uninstall"
   Delete "$INSTDIR\gubcam-agent.jar"
   IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
     nsExec::ExecToLog '"$INSTDIR\adb.exe" kill-server'
+    Pop $R0
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
       nsExec::ExecToLog 'taskkill.exe /F /IM adb.exe'
+      Pop $R0
       Sleep 400
       Delete "$INSTDIR\adb.exe"
       IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
         Delete /REBOOTOK "$INSTDIR\adb.exe"
+        Delete /REBOOTOK "$INSTDIR\AdbWinApi.dll"
+        Delete /REBOOTOK "$INSTDIR\AdbWinUsbApi.dll"
         RMDir /REBOOTOK "$INSTDIR"
   un_adb_removed:
   Delete "$INSTDIR\AdbWinApi.dll"

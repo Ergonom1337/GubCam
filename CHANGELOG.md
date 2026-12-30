@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.1.2] — 2026-12-30
+
+### 🇷🇺 Русский
+
+Крупное обновление плавности видео, работы с камерами, интерфейса и общей стабильности для Windows и Android.
+
+- **Плавность видео и превью:**
+  - заметно повышена стабильность и плавность передачи камеры и экрана по Wi-Fi в 30 и 60 FPS за счёт оптимизации сетевого буфера и адаптивной синхронизации кадров;
+  - убраны просадки частоты кадров превью на смартфоне (переход на аппаратный вывод и стабильное управление частотой экрана).
+- **Камера и переключение модулей:**
+  - расширена поддержка 60 FPS для широкоугольных и фронтальных модулей на современных смартфонах (включая устройства Qualcomm и MediaTek);
+  - при переключении между модулями с разными ограничениями теперь сохраняются и автоматически восстанавливаются выбранные FPS и разрешение;
+  - исправлены пропорции превью фронтальной камеры, кратковременный переворот картинки при смене модуля и защита от перегрева.
+- **Трансляция экрана:**
+  - улучшена плавность и стабильность зеркалирования экрана по Wi-Fi (фиксированная цель 60 FPS, оптимизированная передача системного звука);
+  - исправлены лишний поворот превью при вращении экрана по Wi-Fi и мигание экрана ожидания при запуске по USB.
+- **Интерфейс и управление:**
+  - в Windows добавлена настройка смещения обрезки при смене соотношения сторон (соотношение сторон больше не влияет на трансляцию экрана и не сбрасывается кнопкой сброса цвета);
+  - добавлена ручная настройка порта подключения в Windows, убран лишний режим Wi-Fi ADB и убран нерабочий баланс белого;
+  - поправлены вёрстка настроек Windows, выравнивание экрана приватности на Android и мелкие визуальные недочёты.
+- **Стабильность, виртуальная камера и установщик:**
+  - исправлена установка виртуальной камеры из приложения с первого раза и улучшена надёжность установщика и удаления;
+  - закрыт ряд скрытых ошибок в сети, декодере, записи, аудио и Android-клиенте, повышающих общую отказоустойчивость.
+
+### 🇬🇧 English
+
+Major smoothness, multi-camera, UI, and stability update for Windows and Android.
+
+- **Video Smoothness & Preview:**
+  - significantly improved Wi-Fi streaming smoothness at 30 and 60 FPS across Camera and Screen modes via network buffering and adaptive frame pacing improvements;
+  - eliminated phone camera preview frame drops with hardware-accelerated preview presentation and smarter refresh-rate management.
+- **Camera & Multi-Lens Support:**
+  - expanded 60 FPS detection and support for ultra-wide and front cameras on modern devices (including Qualcomm and MediaTek);
+  - preferred FPS and resolution are now remembered and automatically restored when switching between lenses with different capabilities;
+  - fixed front-camera preview proportions, brief orientation glitches during lens switches, and thermal protection behavior.
+- **Screen Mirroring:**
+  - improved Wi-Fi screen mirroring smoothness and audio efficiency (fixed 60 FPS target and optimized system audio streaming);
+  - fixed unexpected preview rotation glitches over Wi-Fi and waiting-screen flicker when starting over USB.
+- **UI & Controls:**
+  - added crop offset control for aspect-ratio framing on Windows (aspect ratio no longer affects Screen mode and is preserved when resetting color adjustments);
+  - added manual port configuration on Windows, removed unused Wi-Fi ADB mode, and removed non-functional white balance control;
+  - polished Windows settings layout, Android privacy overlay alignment, and minor UI issues.
+- **Stability, Virtual Camera & Installer:**
+  - fixed first-attempt in-app virtual camera installation and improved installer and uninstaller reliability;
+  - resolved numerous underlying networking, decoding, recording, audio, and Android lifecycle bugs for better overall resilience.
+
 ## [0.1.1] — 2026-12-29
 
 ### 🇷🇺 Русский

@@ -600,6 +600,7 @@ private class QrCameraController(
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var lastDecodeMs = 0L
+    private var openRetryCount = 0
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -616,7 +617,14 @@ private class QrCameraController(
             } catch (_: Throwable) {
                 false
             }
-        } ?: mgr.cameraIdList.firstOrNull() ?: return
+        } ?: mgr.cameraIdList.firstOrNull()
+        if (camId == null) {
+            t.quitSafely()
+            thread = null
+            handler = null
+            running.set(false)
+            return
+        }
 
         previewTexture.setDefaultBufferSize(640, 480)
         val pvSurface = Surface(previewTexture)
@@ -660,7 +668,10 @@ private class QrCameraController(
                 }
                 val text = res?.text
                 if (!text.isNullOrBlank()) {
-                    running.set(false)
+                    // Only stop scanning once a valid GubCam pairing URI is recognized.
+                    if (QrPairUri.parse(text).isSuccess) {
+                        running.set(false)
+                    }
                     onDecoded(text)
                 }
             } finally {
@@ -668,6 +679,18 @@ private class QrCameraController(
             }
         }, h)
 
+        openCameraAttempt(mgr, camId, pvSurface, ir, h)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraAttempt(
+        mgr: CameraManager,
+        camId: String,
+        pvSurface: Surface,
+        ir: ImageReader,
+        h: Handler,
+    ) {
+        if (!running.get()) return
         try {
             mgr.openCamera(
                 camId,
@@ -678,6 +701,7 @@ private class QrCameraController(
                             device.close()
                             return
                         }
+                        openRetryCount = 0
                         cameraDevice = device
                         try {
                             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -712,6 +736,12 @@ private class QrCameraController(
 
                     override fun onError(device: CameraDevice, error: Int) {
                         device.close()
+                        if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE &&
+                            running.get() && openRetryCount < 4
+                        ) {
+                            openRetryCount += 1
+                            h.postDelayed({ openCameraAttempt(mgr, camId, pvSurface, ir, h) }, 150L)
+                        }
                     }
                 },
                 h,
@@ -721,17 +751,38 @@ private class QrCameraController(
 
     fun stop() {
         running.set(false)
-        try { session?.stopRepeating() } catch (_: Throwable) {}
-        try { session?.close() } catch (_: Throwable) {}
-        session = null
-        try { cameraDevice?.close() } catch (_: Throwable) {}
-        cameraDevice = null
-        try { imageReader?.close() } catch (_: Throwable) {}
-        imageReader = null
-        try { previewSurface?.release() } catch (_: Throwable) {}
-        previewSurface = null
-        thread?.quitSafely()
-        thread = null
+        val h = handler
+        val t = thread
         handler = null
+        thread = null
+        val cleanup = {
+            try { session?.stopRepeating() } catch (_: Throwable) {}
+            try { session?.close() } catch (_: Throwable) {}
+            session = null
+            try { cameraDevice?.close() } catch (_: Throwable) {}
+            cameraDevice = null
+            try { imageReader?.close() } catch (_: Throwable) {}
+            imageReader = null
+            try { previewSurface?.release() } catch (_: Throwable) {}
+            previewSurface = null
+        }
+        if (h != null && t != null && android.os.Looper.myLooper() != t.looper) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            h.post {
+                try {
+                    cleanup()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            try {
+                latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        } else {
+            cleanup()
+        }
+        t?.quitSafely()
     }
 }

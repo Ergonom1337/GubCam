@@ -139,7 +139,8 @@ final class UhidKeyboard {
             } else {
                 pressedModifiers &= ~modBit;
             }
-            return writeCurrentReport(metaState);
+            // Do not re-assert the just-released modifier from a stale metaState.
+            return writeCurrentReport(0);
         }
 
         int usage = mapAndroidKeyToHidUsage(androidKeyCode);
@@ -156,9 +157,9 @@ final class UhidKeyboard {
     private boolean writeCurrentReport(int metaState) {
         int mods = pressedModifiers;
         if (metaState != 0) {
-            if ((metaState & META_CTRL_ON) != 0) mods |= 0x01;
-            if ((metaState & META_SHIFT_ON) != 0) mods |= 0x02;
-            if ((metaState & META_ALT_ON) != 0) mods |= 0x04;
+            if ((metaState & META_CTRL_ON) != 0 && (mods & 0x11) == 0) mods |= 0x01;
+            if ((metaState & META_SHIFT_ON) != 0 && (mods & 0x22) == 0) mods |= 0x02;
+            if ((metaState & META_ALT_ON) != 0 && (mods & 0x44) == 0) mods |= 0x04;
         }
 
         byte[] report = new byte[8];

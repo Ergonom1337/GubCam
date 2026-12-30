@@ -146,7 +146,9 @@ impl AudioDecoder {
                 validate_opus_frame_samples(frame_samples)?;
                 let decoder = OpusDecoder::new(SAMPLE_RATE_HZ as i32, ch)
                     .map_err(|e| AudioError::CodecInit(format!("{e}")))?;
-                (DecoderBackend::Opus(Box::new(decoder)), frame_samples * ch)
+                // Size scratch to RFC 6716 max (120 ms = 5760 samples/ch) so valid longer
+                // Opus packets arriving after negotiation never fail with buffer-too-small.
+                (DecoderBackend::Opus(Box::new(decoder)), MAX_OPUS_FRAME_SAMPLES * ch)
             }
         };
 
@@ -183,12 +185,12 @@ impl AudioDecoder {
                 Ok(sample_count / self.channels)
             }
             DecoderBackend::Opus(decoder) => {
-                let needed = self.frame_samples * self.channels;
+                let needed = MAX_OPUS_FRAME_SAMPLES * self.channels;
                 if self.scratch.len() < needed {
                     self.scratch.resize(needed, 0.0);
                 }
                 let decoded_frames = decoder
-                    .decode(packet, self.frame_samples, &mut self.scratch[..needed])
+                    .decode(packet, MAX_OPUS_FRAME_SAMPLES, &mut self.scratch[..needed])
                     .map_err(|e| AudioError::CodecDecode(format!("{e}")))?;
                 out_unit.extend_from_slice(&self.scratch[..decoded_frames * self.channels]);
                 Ok(decoded_frames)

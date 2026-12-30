@@ -2291,6 +2291,7 @@ pub struct SettingsDrawerInput<'a> {
     pub measured_fps: f32,
     pub frame_count: u64,
     pub listen_port: u16,
+    pub listen_port_error: Option<&'a str>,
     pub portable: bool,
     pub transport_label: &'a str,
     pub status_detail: &'a str,
@@ -2306,7 +2307,6 @@ pub struct SettingsDrawerInput<'a> {
     pub torch_enabled: bool,
     pub zoom_ratio: f32,
     pub ev_comp: f32,
-    pub wb_mode: usize,
     pub show_telemetry_hud: bool,
     pub telemetry: &'a TelemetrySnapshot,
     pub thermal_guard_enabled: bool,
@@ -2339,6 +2339,8 @@ pub struct SettingsDrawerActions {
     pub set_theme: Option<ThemeMode>,
     pub set_reduced_motion: Option<bool>,
     pub set_close_to_tray: Option<bool>,
+    pub apply_listen_port: bool,
+    pub reset_listen_port: bool,
     pub toggle_vcam: bool,
     pub install_vcam: bool,
     pub uninstall_vcam: bool,
@@ -2374,7 +2376,6 @@ pub struct SettingsDrawerActions {
     pub set_torch: Option<bool>,
     pub set_zoom: Option<f32>,
     pub set_ev: Option<f32>,
-    pub select_wb: Option<usize>,
     pub set_show_telemetry_hud: Option<bool>,
     pub set_thermal_guard: Option<bool>,
     pub toggle_demo_device: bool,
@@ -2599,7 +2600,7 @@ pub fn draw_settings_drawer(
     window_rect: Rect,
     m3e: &M3EState,
     input: &SettingsDrawerInput<'_>,
-    _wireless_adb_addr: &mut String,
+    listen_port_input: &mut String,
     _scrcpy_text_input: &mut String,
 ) -> SettingsDrawerActions {
     let mut actions = SettingsDrawerActions::default();
@@ -2759,6 +2760,93 @@ pub fn draw_settings_drawer(
                                     Some(s.tip_close_to_tray),
                                 ) {
                                     actions.set_close_to_tray = Some(close_to_tray);
+                                }
+                            });
+
+                            // ── 1a. Подключение (TCP-порт) ──
+                            draw_drawer_section_card(ui, scheme, s.sec_connection, |ui| {
+                                ui.label(
+                                    RichText::new(s.lbl_listen_port)
+                                        .size(12.0)
+                                        .color(scheme.on_surface_variant),
+                                );
+                                ui.label(
+                                    RichText::new(s.hint_listen_port)
+                                        .size(11.0)
+                                        .color(with_alpha(scheme.on_surface_variant, 0.78)),
+                                );
+                                ui.add_space(6.0);
+                                let parsed_input = listen_port_input
+                                    .trim()
+                                    .parse::<u16>()
+                                    .ok()
+                                    .filter(|&p| p > 0);
+                                let can_apply = parsed_input != Some(input.listen_port);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let edit_resp = ui.add(
+                                        egui::TextEdit::singleline(listen_port_input)
+                                            .id_source("drawer_listen_port_input")
+                                            .char_limit(5)
+                                            .desired_width(80.0)
+                                            .text_color(scheme.on_surface),
+                                    );
+                                    if edit_resp.changed() {
+                                        listen_port_input.retain(|c| c.is_ascii_digit());
+                                    }
+                                    if edit_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        actions.apply_listen_port = true;
+                                    }
+                                    let apply_r = ui.add_enabled(
+                                        can_apply,
+                                        egui::Button::new(
+                                            RichText::new(s.btn_apply)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(if can_apply {
+                                                    scheme.on_primary
+                                                } else {
+                                                    with_alpha(scheme.on_surface_variant, 0.55)
+                                                }),
+                                        )
+                                        .fill(if can_apply {
+                                            scheme.primary
+                                        } else {
+                                            scheme.surface_container_highest
+                                        })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(Vec2::new(72.0, 30.0)),
+                                    );
+                                    if apply_r.clicked() {
+                                        actions.apply_listen_port = true;
+                                    }
+                                    if input.listen_port != 51740 {
+                                        let reset_r = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(s.btn_reset_port)
+                                                        .size(11.5)
+                                                        .color(scheme.on_secondary_container),
+                                                )
+                                                .fill(scheme.secondary_container)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(16))
+                                                .min_size(Vec2::new(62.0, 30.0)),
+                                            )
+                                            .on_hover_text(s.tip_reset_port);
+                                        if reset_r.clicked() {
+                                            actions.reset_listen_port = true;
+                                        }
+                                    }
+                                });
+                                if let Some(err) = input.listen_port_error {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(err).size(11.5).color(scheme.error),
+                                    );
                                 }
                             });
 
@@ -3660,6 +3748,22 @@ pub fn draw_settings_drawer(
                                             grade_dirty = true;
                                         }
                                     }
+                                    if grade.aspect_mode != 0 {
+                                        ui.add_space(2.0);
+                                        let mut crop_pct = grade.crop_offset * 100.0;
+                                        if draw_grade_slider_row(
+                                            ui,
+                                            scheme,
+                                            s.lbl_crop_offset,
+                                            &mut crop_pct,
+                                            -100.0..=100.0,
+                                            0,
+                                            "%",
+                                        ) {
+                                            grade.crop_offset = (crop_pct / 100.0).clamp(-1.0, 1.0);
+                                            grade_dirty = true;
+                                        }
+                                    }
                                 }
 
                                 ui.add_space(4.0);
@@ -3695,30 +3799,6 @@ pub fn draw_settings_drawer(
                                     " EV",
                                 ) {
                                     actions.set_ev = Some(ev);
-                                }
-
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(s.lbl_wb)
-                                        .size(12.0)
-                                        .color(scheme.on_surface_variant),
-                                );
-                                ui.add_space(4.0);
-                                if let Some(wb) = draw_segmented_pills(
-                                    ui,
-                                    scheme,
-                                    "drawer_wb_pills",
-                                    Some(input.wb_mode),
-                                    &[
-                                        (0usize, s.wb_auto),
-                                        (1usize, s.wb_daylight),
-                                        (2usize, s.wb_tungsten),
-                                        (3usize, s.wb_shade),
-                                    ],
-                                ) {
-                                    if wb != input.wb_mode {
-                                        actions.select_wb = Some(wb);
-                                    }
                                 }
 
                                 ui.add_space(6.0);

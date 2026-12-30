@@ -486,6 +486,26 @@ object CameraCapabilitiesHelper {
         } ?: (safeW to safeH)
     }
 
+    private var cachedAvcCaps: android.media.MediaCodecInfo.VideoCapabilities? = null
+    private var cachedHevcCaps: android.media.MediaCodecInfo.VideoCapabilities? = null
+    private var encoderCapsProbed: Boolean = false
+
+    fun encoderSupportsFormat(w: Int, h: Int, fps: Int, useHevc: Boolean): Boolean {
+        if (fps <= 30) return true
+        if (!encoderCapsProbed) {
+            cachedAvcCaps = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_AVC)
+            cachedHevcCaps = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            encoderCapsProbed = true
+        }
+        val caps = if (useHevc) (cachedHevcCaps ?: cachedAvcCaps) else cachedAvcCaps
+        caps ?: return true
+        return try {
+            caps.areSizeAndRateSupported(w, h, fps.toDouble())
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
     private fun findEncoderCapabilities(mime: String): android.media.MediaCodecInfo.VideoCapabilities? {
         return try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)

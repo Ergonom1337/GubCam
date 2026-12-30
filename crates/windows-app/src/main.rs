@@ -10,7 +10,6 @@ mod lut;
 mod m3e_ui;
 mod multi_device;
 mod net;
-mod recorder;
 mod renderer;
 mod scrcpy_host;
 mod settings;

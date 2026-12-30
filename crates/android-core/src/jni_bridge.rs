@@ -438,21 +438,6 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_getLastMicPeakDbfsX100<'
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_gubcam_app_NativeBridge_setDownloadDir<'caller>(
-    mut unowned_env: EnvUnowned<'caller>,
-    _class: JClass<'caller>,
-    path: JString<'caller>,
-) {
-    unowned_env
-        .with_env(|env| -> jni::errors::Result<()> {
-            let p = path.try_to_string(env)?;
-            global_session().set_download_dir(std::path::PathBuf::from(p));
-            Ok(())
-        })
-        .resolve::<LogErrorAndDefault>();
-}
-
-#[no_mangle]
 pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendClipboardText<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -498,22 +483,6 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_pollScrcpyEvent<'caller>
             } else {
                 env.byte_array_from_slice(&[])
             }
-        })
-        .resolve::<LogErrorAndDefault>()
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_gubcam_app_NativeBridge_pollCompletedFile<'caller>(
-    mut unowned_env: EnvUnowned<'caller>,
-    _class: JClass<'caller>,
-) -> JString<'caller> {
-    unowned_env
-        .with_env(|env| -> jni::errors::Result<JString<'caller>> {
-            let out = match global_session().poll_completed_file() {
-                Some((kind, path)) => format!("{kind}:{path}"),
-                None => String::new(),
-            };
-            env.new_string(out)
         })
         .resolve::<LogErrorAndDefault>()
 }

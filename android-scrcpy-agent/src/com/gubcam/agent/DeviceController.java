@@ -226,6 +226,28 @@ final class DeviceController {
         }
     }
 
+    private static Object[] buildClipboardArgs(Class<?>[] pt, ClipData clipToSet) {
+        Object[] args = new Object[pt.length];
+        boolean usedPkg = false;
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> t = pt[i];
+            if (ClipData.class.isAssignableFrom(t)) {
+                if (clipToSet == null) return null;
+                args[i] = clipToSet;
+            } else if (t == String.class) {
+                args[i] = usedPkg ? null : SHELL_PKG;
+                usedPkg = true;
+            } else if (t == int.class || t == Integer.class) {
+                args[i] = 0;
+            } else if (t == boolean.class || t == Boolean.class) {
+                args[i] = Boolean.FALSE;
+            } else {
+                args[i] = null;
+            }
+        }
+        return args;
+    }
+
     boolean setClipboardText(String text) {
         if (text == null) return false;
         try {
@@ -234,21 +256,14 @@ final class DeviceController {
             ClipData data = ClipData.newPlainText("gubcam", text);
             lastClipboardHash = ProtoCodec.fnv1a64(text);
 
-            // Try common IClipboard.setPrimaryClip signatures across Android 11-15.
+            // Try common IClipboard.setPrimaryClip signatures across Android 10-16+.
             for (Method m : clipboard.getClass().getMethods()) {
                 if (!m.getName().equals("setPrimaryClip")) continue;
-                Class<?>[] pt = m.getParameterTypes();
+                Object[] args = buildClipboardArgs(m.getParameterTypes(), data);
+                if (args == null) continue;
                 try {
-                    if (pt.length == 3) {
-                        m.invoke(clipboard, data, SHELL_PKG, 0);
-                        return true;
-                    } else if (pt.length == 4) {
-                        m.invoke(clipboard, data, SHELL_PKG, null, 0);
-                        return true;
-                    } else if (pt.length == 5) {
-                        m.invoke(clipboard, data, SHELL_PKG, null, 0, 0);
-                        return true;
-                    }
+                    m.invoke(clipboard, args);
+                    return true;
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable t) {
@@ -264,18 +279,11 @@ final class DeviceController {
             ClipData clip = null;
             for (Method m : clipboard.getClass().getMethods()) {
                 if (!m.getName().equals("getPrimaryClip")) continue;
-                Class<?>[] pt = m.getParameterTypes();
+                Object[] args = buildClipboardArgs(m.getParameterTypes(), null);
+                if (args == null) continue;
                 try {
-                    if (pt.length == 2) {
-                        clip = (ClipData) m.invoke(clipboard, SHELL_PKG, 0);
-                        break;
-                    } else if (pt.length == 3) {
-                        clip = (ClipData) m.invoke(clipboard, SHELL_PKG, null, 0);
-                        break;
-                    } else if (pt.length == 4) {
-                        clip = (ClipData) m.invoke(clipboard, SHELL_PKG, null, 0, 0);
-                        break;
-                    }
+                    clip = (ClipData) m.invoke(clipboard, args);
+                    break;
                 } catch (Throwable ignored) {}
             }
             if (clip == null || clip.getItemCount() == 0) return null;

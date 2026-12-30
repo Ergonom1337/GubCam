@@ -55,8 +55,6 @@ pub struct FloatingToolbarActions {
     pub toggle_privacy: bool,
     pub toggle_rotate: bool,
     pub toggle_clean_feed: bool,
-    pub toggle_record: bool,
-    pub take_screenshot: bool,
     pub toggle_pin: bool,
     pub open_settings: bool,
     pub toggle_screen_off: bool,
@@ -960,7 +958,6 @@ pub fn draw_bottom_dock(
     muted: bool,
     privacy_on: bool,
     cf_open: bool,
-    recording_active: bool,
     scrcpy_stay_awake: bool,
     camera_caps: Option<&CameraCapabilitiesReport>,
     active_camera_id: &str,
@@ -974,13 +971,6 @@ pub fn draw_bottom_dock(
     let alpha = 1.0_f32;
     let scheme = &m3e.scheme;
     let s = strings(m3e.lang);
-
-    let pulse = if recording_active && !m3e.reduced_motion {
-        let t = ui.ctx().input(|i| i.time) as f32;
-        0.5 + 0.5 * (t * 4.5).sin()
-    } else {
-        1.0
-    };
 
     let avail_w = ui.available_width();
     let dock_w_id = ui.make_persistent_id((
@@ -1355,68 +1345,6 @@ pub fn draw_bottom_dock(
                         if cf_r.clicked() {
                             actions.toggle_clean_feed = true;
                         }
-
-                        let rec_text = if recording_active {
-                            s.dock_stop
-                        } else {
-                            s.dock_record
-                        };
-                        let rec_bg = if recording_active {
-                            scheme.error_container
-                        } else {
-                            scheme.surface_container_highest
-                        };
-                        let rec_fg = if recording_active {
-                            scheme.on_error_container
-                        } else {
-                            scheme.on_surface
-                        };
-                        let rec_w = (measure_text_width(ui, rec_text, 12.0) + 34.0).max(68.0);
-                        let (rec_rect, rec_resp) =
-                            ui.allocate_exact_size(Vec2::new(rec_w, 30.0), Sense::click());
-                        ui.painter()
-                            .rect_filled(rec_rect, CornerRadius::same(16), rec_bg);
-                        let dot_col = if recording_active {
-                            with_alpha(scheme.error, 0.45 + 0.55 * pulse)
-                        } else {
-                            with_alpha(scheme.error, 0.88)
-                        };
-                        ui.painter().circle_filled(
-                            Pos2::new(rec_rect.min.x + 14.0, rec_rect.center().y),
-                            if recording_active { 4.8 } else { 4.2 },
-                            dot_col,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rec_rect.min.x + 25.0, rec_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            rec_text,
-                            FontId::proportional(12.0),
-                            rec_fg,
-                        );
-                        rec_resp.widget_info(|| {
-                            WidgetInfo::selected(Role::Button, true, recording_active, rec_text)
-                        });
-                        if rec_resp.clicked() {
-                            actions.toggle_record = true;
-                        }
-
-                        let shot_w = (measure_text_width(ui, s.dock_shot, 12.0) + 20.0).max(60.0);
-                        let shot_resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(s.dock_shot)
-                                    .size(12.0)
-                                    .color(scheme.on_surface),
-                            )
-                            .fill(scheme.surface_container_highest)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(shot_w, 30.0)),
-                        );
-                        shot_resp
-                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, s.dock_shot));
-                        if shot_resp.clicked() {
-                            actions.take_screenshot = true;
-                        }
                     }
                 });
             });
@@ -1442,7 +1370,6 @@ pub fn draw_floating_toolbar(
     muted: bool,
     privacy_on: bool,
     cf_open: bool,
-    recording_active: bool,
     _scrcpy_screen_off: bool,
 ) -> FloatingToolbarActions {
     let mut actions = FloatingToolbarActions::default();
@@ -1459,13 +1386,6 @@ pub fn draw_floating_toolbar(
     let offset_x = preview_rect.center().x - root_rect.center().x;
     let bottom_clearance = (root_rect.max.y - preview_rect.max.y).max(0.0) + 18.0;
     let offset_y = -(bottom_clearance - y_slide);
-
-    let pulse = if recording_active && !m3e.reduced_motion {
-        let t = ctx.input(|i| i.time) as f32;
-        0.5 + 0.5 * (t * 4.5).sin()
-    } else {
-        1.0
-    };
 
     let area_resp = Area::new(Id::unique("gubcam_floating_toolbar"))
         .order(Order::Foreground)
@@ -1694,99 +1614,6 @@ pub fn draw_floating_toolbar(
                             );
                             if cf_r.clicked() {
                                 actions.toggle_clean_feed = true;
-                            }
-
-                            // Record button with pulsing red dot
-                            let rec_text = if recording_active {
-                                s.dock_stop
-                            } else {
-                                s.dock_record
-                            };
-                            let rec_bg = if recording_active {
-                                with_alpha(scheme.error_container, alpha)
-                            } else {
-                                with_alpha(scheme.surface_container_highest, alpha)
-                            };
-                            let rec_fg = if recording_active {
-                                with_alpha(scheme.on_error_container, alpha)
-                            } else {
-                                with_alpha(scheme.on_surface, alpha)
-                            };
-                            let rec_text_w = measure_text_width(ui, rec_text, 12.0);
-                            let rec_w = (rec_text_w + 34.0).max(68.0);
-                            let (rec_rect, rec_resp) =
-                                ui.allocate_exact_size(Vec2::new(rec_w, 30.0), Sense::click());
-                            ui.painter().rect_filled(
-                                rec_rect,
-                                CornerRadius::same(16),
-                                rec_bg,
-                            );
-                            if rec_resp.hovered() || recording_active {
-                                ui.painter().rect_stroke(
-                                    rec_rect,
-                                    CornerRadius::same(16),
-                                    Stroke::new(
-                                        1.0,
-                                        with_alpha(
-                                            if recording_active {
-                                                scheme.error
-                                            } else {
-                                                scheme.outline
-                                            },
-                                            alpha * 0.85,
-                                        ),
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            let dot_col = if recording_active {
-                                with_alpha(scheme.error, alpha * (0.45 + 0.55 * pulse))
-                            } else {
-                                with_alpha(scheme.error, alpha * 0.88)
-                            };
-                            ui.painter().circle_filled(
-                                Pos2::new(rec_rect.min.x + 14.0, rec_rect.center().y),
-                                if recording_active { 4.8 } else { 4.2 },
-                                dot_col,
-                            );
-                            ui.painter().text(
-                                Pos2::new(rec_rect.min.x + 25.0, rec_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                rec_text,
-                                FontId::proportional(12.0),
-                                rec_fg,
-                            );
-                            rec_resp.widget_info(|| {
-                                WidgetInfo::selected(
-                                    Role::Button,
-                                    true,
-                                    recording_active,
-                                    rec_text,
-                                )
-                            });
-                            if rec_resp.clicked() {
-                                actions.toggle_record = true;
-                            }
-
-                            // Screenshot button
-                            let shot_w =
-                                (measure_text_width(ui, s.dock_shot, 12.0) + 20.0).max(60.0);
-                            let shot_resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(s.dock_shot)
-                                        .size(12.0)
-                                        .color(with_alpha(scheme.on_surface, alpha)),
-                                )
-                                .fill(with_alpha(scheme.surface_container_highest, alpha))
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(16))
-                                .min_size(Vec2::new(shot_w, 30.0)),
-                            );
-                            shot_resp.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, s.dock_shot)
-                            });
-                            if shot_resp.clicked() {
-                                actions.take_screenshot = true;
                             }
 
                             let pin_text = if m3e.toolbar_pinned {
@@ -2295,7 +2122,6 @@ pub struct SettingsDrawerInput<'a> {
     pub portable: bool,
     pub transport_label: &'a str,
     pub status_detail: &'a str,
-    pub file_transfer_status: &'a str,
     pub audio_status: &'a AudioOutputStatus,
     pub active_audio_cfg: Option<AudioConfigPayload>,
     // Stage 7 camera, color, LUT, telemetry & multi-device controls
@@ -2311,7 +2137,7 @@ pub struct SettingsDrawerInput<'a> {
     pub telemetry: &'a TelemetrySnapshot,
     pub thermal_guard_enabled: bool,
     pub demo_device_active: bool,
-    // Dynamic device capabilities & recording format/folder
+    // Dynamic device capabilities
     pub camera_caps: Option<&'a CameraCapabilitiesReport>,
     pub active_camera_id: &'a str,
     pub video_width: u16,
@@ -2319,10 +2145,7 @@ pub struct SettingsDrawerInput<'a> {
     pub video_fps: u16,
     pub video_bitrate_kbps: u32,
     pub video_codec: VideoCodec,
-    pub recording_codec: Option<VideoCodec>,
     pub host_supports_hevc: bool,
-    pub captures_dir_display: &'a str,
-    pub has_custom_captures_dir: bool,
     // Audio & Microphone controls (mirrors Audio tab for live tweaking during Video/Screen)
     pub dsp_cfg: core_audio::DspConfig,
     pub self_monitor_enabled: bool,
@@ -2369,10 +2192,6 @@ pub struct SettingsDrawerActions {
     pub select_lens: Option<usize>,
     pub select_camera_id: Option<String>,
     pub set_stream_format: Option<(u16, u16, u16, u32, VideoCodec)>,
-    pub set_recording_codec: Option<Option<VideoCodec>>,
-    pub choose_captures_dir: bool,
-    pub open_captures_dir: bool,
-    pub reset_captures_dir: bool,
     pub set_torch: Option<bool>,
     pub set_zoom: Option<f32>,
     pub set_ev: Option<f32>,
@@ -2855,128 +2674,6 @@ pub fn draw_settings_drawer(
                                 .camera_caps
                                 .map_or(true, |c| c.supported_codecs.contains(&VideoCodec::Hevc));
                             let hevc_ok = input.host_supports_hevc && hevc_device_ok;
-
-                            draw_drawer_section_card(ui, scheme, s.sec_video_recording, |ui| {
-                                ui.label(
-                                    RichText::new(s.sec_video_note)
-                                        .size(11.0)
-                                        .color(scheme.on_surface_variant),
-                                );
-                                ui.add_space(4.0);
-
-                                let rec_codec_lbl = match input.recording_codec {
-                                    None => s.rec_codec_same_as_stream,
-                                    Some(VideoCodec::Hevc) => "H.265 (HEVC)",
-                                    Some(VideoCodec::H264) => "H.264 (AVC)",
-                                };
-                                ui.label(
-                                    RichText::new(s.lbl_recording_codec)
-                                        .size(12.0)
-                                        .color(scheme.on_surface_variant),
-                                );
-                                let rec_r = ComboBox::from_id_salt("drawer_rec_codec_combo")
-                                    .width(ui.available_width().max(180.0))
-                                    .truncate()
-                                    .selected_text(rec_codec_lbl)
-                                    .show_ui(ui, |ui| {
-                                        let same_sel = input.recording_codec.is_none();
-                                        if ui
-                                            .selectable_label(same_sel, s.rec_codec_same_as_stream)
-                                            .clicked()
-                                            && !same_sel
-                                        {
-                                            actions.set_recording_codec = Some(None);
-                                        }
-                                        let h264_sel =
-                                            input.recording_codec == Some(VideoCodec::H264);
-                                        if ui
-                                            .selectable_label(h264_sel, "H.264 (AVC)")
-                                            .clicked()
-                                            && !h264_sel
-                                        {
-                                            actions.set_recording_codec =
-                                                Some(Some(VideoCodec::H264));
-                                        }
-                                        let hevc_sel =
-                                            input.recording_codec == Some(VideoCodec::Hevc);
-                                        let hevc_item = ui.add_enabled(
-                                            hevc_ok || hevc_sel,
-                                            egui::Button::selectable(hevc_sel, "H.265 (HEVC)"),
-                                        );
-                                        if hevc_item
-                                            .on_disabled_hover_text(s.tip_hevc_unavailable)
-                                            .clicked()
-                                            && !hevc_sel
-                                        {
-                                            actions.set_recording_codec =
-                                                Some(Some(VideoCodec::Hevc));
-                                        }
-                                    });
-                                rec_r.response.on_hover_text(s.sec_video_note);
-
-                                ui.add_space(6.0);
-                                ui.separator();
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(s.lbl_captures_dir)
-                                        .size(12.0)
-                                        .color(scheme.on_surface_variant),
-                                )
-                                .on_hover_text(s.tip_captures_dir);
-                                ui.label(
-                                    RichText::new(truncate_ellipsis(input.captures_dir_display, 38))
-                                        .size(11.0)
-                                        .color(scheme.on_surface),
-                                )
-                                .on_hover_text(input.captures_dir_display);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let choose_r = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(s.btn_choose_folder)
-                                                .size(12.0)
-                                                .color(scheme.on_secondary_container),
-                                        )
-                                        .fill(scheme.secondary_container)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(Vec2::new(84.0, 28.0)),
-                                    );
-                                    if choose_r.on_hover_text(s.tip_captures_dir).clicked() {
-                                        actions.choose_captures_dir = true;
-                                    }
-                                    let open_r = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(s.btn_open_folder)
-                                                .size(12.0)
-                                                .color(scheme.on_surface),
-                                        )
-                                        .fill(scheme.surface_container_high)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(Vec2::new(72.0, 28.0)),
-                                    );
-                                    if open_r.clicked() {
-                                        actions.open_captures_dir = true;
-                                    }
-                                    if input.has_custom_captures_dir {
-                                        let rst_r = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(s.btn_reset_folder)
-                                                    .size(12.0)
-                                                    .color(scheme.on_surface_variant),
-                                            )
-                                            .fill(scheme.surface_container_high)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(12))
-                                            .min_size(Vec2::new(72.0, 28.0)),
-                                        );
-                                        if rst_r.clicked() {
-                                            actions.reset_captures_dir = true;
-                                        }
-                                    }
-                                });
-                            });
 
                             // ── 2. Виртуальная камера и окно захвата ──
                             draw_drawer_section_card(ui, scheme, s.sec_camera_capture, |ui| {
@@ -4065,8 +3762,6 @@ pub fn draw_settings_drawer(
                                         draw_hotkey_row(ui, scheme, "Ctrl+M / Ctrl+Alt+M", s.hk_mute);
                                         draw_hotkey_row(ui, scheme, "Ctrl+Alt+F", s.hk_freeze);
                                         draw_hotkey_row(ui, scheme, "Ctrl+Alt+C", s.hk_clean_feed);
-                                        draw_hotkey_row(ui, scheme, "Ctrl+Alt+R", s.hk_record);
-                                        draw_hotkey_row(ui, scheme, "Ctrl+Alt+S", s.hk_shot);
                                         draw_hotkey_row(ui, scheme, "Ctrl+Alt+T", s.hk_torch);
                                         draw_hotkey_row(ui, scheme, "Ctrl+Alt+1/2/3", s.hk_modes);
                                     }
@@ -4292,13 +3987,6 @@ pub fn draw_settings_drawer(
                                                 RichText::new(input.status_detail)
                                                     .size(11.0)
                                                     .color(scheme.on_surface_variant),
-                                            );
-                                        }
-                                        if !input.file_transfer_status.is_empty() {
-                                            ui.label(
-                                                RichText::new(input.file_transfer_status)
-                                                    .size(11.0)
-                                                    .color(scheme.info()),
                                             );
                                         }
 

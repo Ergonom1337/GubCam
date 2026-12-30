@@ -86,7 +86,11 @@ class CameraVideoStreamer(
     private val diagTxMaxUs = java.util.concurrent.atomic.AtomicLong(0L)
     private val diagTxDrops = AtomicInteger(0)
     private val diagTxQMax = AtomicInteger(0)
+    private val totalTxSent = java.util.concurrent.atomic.AtomicLong(0L)
+    private val totalTxDrops = java.util.concurrent.atomic.AtomicLong(0L)
     private val diagCamMinUs = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
+
+    fun totalDroppedFrames(): Int = totalTxDrops.get().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     private val diagCamMaxUs = java.util.concurrent.atomic.AtomicLong(0L)
     private val diagCamLastTsNs = java.util.concurrent.atomic.AtomicLong(-1L)
 
@@ -794,11 +798,18 @@ class CameraVideoStreamer(
         cameraDevice = null
     }
 
-    private fun drainPendingTxQueue() {
+    private fun drainPendingTxQueue(countAsDropped: Boolean = false): Int {
+        var count = 0
         while (true) {
             val pkt = pendingTxQueue.poll() ?: break
+            count++
             if (freeTxPool.size < 10) freeTxPool.offer(pkt)
         }
+        if (countAsDropped && count > 0) {
+            diagTxDrops.addAndGet(count)
+            totalTxDrops.addAndGet(count.toLong())
+        }
+        return count
     }
 
     private fun releaseCodecOnly() {
@@ -1274,13 +1285,20 @@ class CameraVideoStreamer(
                     while (txUs > curMax && !diagTxMaxUs.compareAndSet(curMax, txUs)) {
                         curMax = diagTxMaxUs.get()
                     }
-                    if (!sent) {
+                    if (sent) {
+                        totalTxSent.incrementAndGet()
+                    } else {
+                        diagTxDrops.incrementAndGet()
+                        totalTxDrops.incrementAndGet()
                         txConfigInvalidated.set(true)
-                        drainPendingTxQueue()
+                        drainPendingTxQueue(countAsDropped = true)
                     }
                 }
             } catch (_: Throwable) {
+                diagTxDrops.incrementAndGet()
+                totalTxDrops.incrementAndGet()
                 txConfigInvalidated.set(true)
+                drainPendingTxQueue(countAsDropped = true)
             } finally {
                 if (freeTxPool.size < 10) {
                     freeTxPool.offer(pkt)
@@ -1300,7 +1318,11 @@ class CameraVideoStreamer(
         codec: MediaCodec,
     ): Boolean {
         if (txDropUntilIdr.get()) {
-            if (!isIdr) return false
+            if (!isIdr) {
+                diagTxDrops.incrementAndGet()
+                totalTxDrops.incrementAndGet()
+                return false
+            }
             txDropUntilIdr.set(false)
         }
         var pkt = freeTxPool.poll()
@@ -1324,15 +1346,18 @@ class CameraVideoStreamer(
         pkt.isIdr = isIdr
 
         if (!pendingTxQueue.offer(pkt)) {
-            diagTxDrops.incrementAndGet()
             if (isIdr) {
-                drainPendingTxQueue()
+                drainPendingTxQueue(countAsDropped = true)
                 if (!pendingTxQueue.offer(pkt)) {
+                    diagTxDrops.incrementAndGet()
+                    totalTxDrops.incrementAndGet()
                     if (freeTxPool.size < 10) freeTxPool.offer(pkt)
                     return false
                 }
                 return true
             }
+            diagTxDrops.incrementAndGet()
+            totalTxDrops.incrementAndGet()
             if (freeTxPool.size < 10) freeTxPool.offer(pkt)
             txDropUntilIdr.set(true)
             requestSyncFrame(codec)
@@ -1348,7 +1373,6 @@ class CameraVideoStreamer(
         val info = MediaCodec.BufferInfo()
         var lastConnGen = -1L
         var configSentForConn = false
-        var framesSentTotal = 0L
         var windowFrames = 0
         var windowBytes = 0L
         var smoothedFps = 0f
@@ -1470,7 +1494,6 @@ class CameraVideoStreamer(
                                     codec = codec,
                                 )
                                 if (queued) {
-                                    framesSentTotal += 1L
                                     windowFrames += 1
                                     windowBytes += info.size.toLong()
                                 }
@@ -1503,7 +1526,7 @@ class CameraVideoStreamer(
                         targetFps = fps,
                         measuredFps = smoothedFps,
                         bitrateKbps = kbps,
-                        framesSent = framesSentTotal,
+                        framesSent = totalTxSent.get(),
                         rotationDeg = sensorRotDeg,
                     ),
                 )

@@ -24,8 +24,8 @@
 ### Camera + Audio
 - Phone camera streaming in **H.264** or **H.265 (HEVC)**, from **480p to 4K**, at **30 / 60 FPS** (depending on device support).
 - Automatic and manual bitrate control, with synced codec selection between PC and phone.
-- Lens switching (main, front, ultra-wide, telephoto), tap-to-focus on preview, zoom, torch, exposure, and white balance.
-- Rotation `0° / 90° / 180° / 270°`, aspect ratio presets (`Auto / 16:9 / 4:3 / 1:1`), and X/Y mirroring.
+- Lens switching (main, front, ultra-wide, telephoto), tap-to-focus on preview, zoom, torch, and exposure.
+- Rotation `0° / 90° / 180° / 270°`, aspect ratio presets (`Auto / 16:9 / 4:3 / 1:1`) with crop offset, and X/Y mirroring.
 - Color grading, `.cube` 3D LUT filters, **Freeze Frame**, and **Privacy Shield**.
 
 ### Audio Only
@@ -38,8 +38,7 @@
 ### Screen Mirror & Control
 - Over USB, uses a lightweight agent (`gubcam-agent.jar`) with no root and no system confirmation dialogs.
 - Over Wi-Fi, uses Android screen capture (`MediaProjection`) and an optional Accessibility service for remote input.
-- Control your phone from PC with mouse (clicks, swipes, scroll, `Ctrl+drag` pinch-to-zoom) and keyboard (including Cyrillic layouts), `Back / Home / Recents` buttons, screen rotation, and a **Stay awake** toggle.
-- Drag-and-drop file transfer to `Downloads` and `.apk` installation from PC.
+- Control your phone from PC with mouse (clicks, live dragging/scrolling, `Ctrl+drag` pinch-to-zoom) and keyboard (including Cyrillic layouts, `Enter`, `Shift+Enter`, `Ctrl+A`, arrow keys, and PC-to-phone clipboard sync with `Ctrl+V`), `Back / Home / Recents` buttons, screen rotation, and a **Stay awake** toggle.
 - Routes Android 11+ system audio directly to PC speakers (separate toggle in audio settings).
 
 ### Virtual Camera & Capture Window
@@ -47,8 +46,8 @@
 - **Capture Window (Clean Feed)** — standalone frameless/clean window with no UI overlays; works on Windows 10 and 11 without Administrator privileges. In OBS Studio, select capture method `Windows 10/11 (WGC)`.
 
 ### More
-- Zero-reencode `.mkv` recording (with separate recording codec choice) and `.png` screenshots to a folder of your choice.
 - Toggleable on-screen telemetry strip (resolution, FPS, codec, bitrate, latency, battery, and phone temperature).
+- Configurable connection port on both Windows and Android.
 - Automatic system language (`Russian` / `English`) and theme detection.
 - End-to-end Wi-Fi traffic encryption (**X25519 + HKDF-SHA256 + ChaCha20-Poly1305**).
 - System tray support and portable mode (`portable.flag` or `--portable`).
@@ -87,8 +86,6 @@ To expose phone audio as a microphone in Discord, Telegram, or OBS, install **VB
 | `Ctrl+Alt+M` | Global | Mute / unmute microphone |
 | `Ctrl+Alt+F` | Global | Freeze / Privacy Shield |
 | `Ctrl+Alt+C` | Global | Open / close Capture Window |
-| `Ctrl+Alt+R` | Global | Start / stop `.mkv` recording |
-| `Ctrl+Alt+S` | Global | Take `.png` screenshot |
 | `Ctrl+Alt+T` | Global | Toggle torch |
 | `Ctrl+Alt+1 / 2 / 3` | Global | Mode: Camera / Audio / Screen |
 

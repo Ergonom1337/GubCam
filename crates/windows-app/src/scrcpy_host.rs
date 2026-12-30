@@ -184,6 +184,32 @@ pub fn egui_key_to_android_keycode(key: egui::Key) -> Option<u32> {
         egui::Key::End => ANDROID_KEYCODE_MOVE_END,
         egui::Key::PageUp => ANDROID_KEYCODE_PAGE_UP,
         egui::Key::PageDown => ANDROID_KEYCODE_PAGE_DOWN,
+        egui::Key::A => 29,
+        egui::Key::B => 30,
+        egui::Key::C => 31,
+        egui::Key::D => 32,
+        egui::Key::E => 33,
+        egui::Key::F => 34,
+        egui::Key::G => 35,
+        egui::Key::H => 36,
+        egui::Key::I => 37,
+        egui::Key::J => 38,
+        egui::Key::K => 39,
+        egui::Key::L => 40,
+        egui::Key::M => 41,
+        egui::Key::N => 42,
+        egui::Key::O => 43,
+        egui::Key::P => 44,
+        egui::Key::Q => 45,
+        egui::Key::R => 46,
+        egui::Key::S => 47,
+        egui::Key::T => 48,
+        egui::Key::U => 49,
+        egui::Key::V => 50,
+        egui::Key::W => 51,
+        egui::Key::X => 52,
+        egui::Key::Y => 53,
+        egui::Key::Z => 54,
         _ => return None,
     })
 }
@@ -650,74 +676,6 @@ pub async fn connect_scrcpy_adb(
     Err(format!(
         "Timed out connecting to android-scrcpy-agent on {addr}: {last_err}"
     ))
-}
-
-/// Pushes a file to `/sdcard/Download/` or installs an `.apk` via `adb install -r`.
-pub async fn push_or_install_via_adb(serial: String, path: PathBuf) -> Result<String, String> {
-    let adb_path = resolve_adb_path();
-    let is_apk = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file.bin")
-        .to_string();
-
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        if is_apk {
-            let out = Command::new(&adb_path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-s", &serial, "install", "-r", &path.to_string_lossy()])
-                .output()
-                .map_err(|e| format!("adb install failed: {e}"))?;
-            if out.status.success() {
-                Ok(format!("Installed APK: {filename}"))
-            } else {
-                Err(format!(
-                    "adb install {filename} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
-        } else {
-            let remote = format!("/sdcard/Download/{filename}");
-            let out = Command::new(&adb_path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-s", &serial, "push", &path.to_string_lossy(), &remote])
-                .output()
-                .map_err(|e| format!("adb push failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "adb push {filename} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            // Single-quote shell-escape path and percent-encode URI characters to prevent
-            // breakage on spaces/parentheses or shell command injection.
-            let encoded_name: String = filename
-                .bytes()
-                .flat_map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                        vec![b as char]
-                    }
-                    other => format!("%{other:02X}").chars().collect(),
-                })
-                .collect();
-            let file_uri = format!("file:///sdcard/Download/{encoded_name}");
-            let escaped_uri = file_uri.replace('\'', "'\\''");
-            let scan_cmd = format!(
-                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d '{escaped_uri}'"
-            );
-            let _ = Command::new(&adb_path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-s", &serial, "shell", &scan_cmd])
-                .output();
-            Ok(format!("Pushed to Downloads: {filename}"))
-        }
-    })
-    .await
-    .map_err(|e| format!("ADB file task error: {e}"))?
 }
 
 /// Shared state rendered into the built-in portrait `540x960` Scrcpy loopback phone frames.

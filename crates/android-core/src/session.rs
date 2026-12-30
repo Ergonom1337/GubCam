@@ -5,7 +5,6 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 #[cfg(not(target_os = "android"))]
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -21,18 +20,16 @@ use core_proto::{
     AudioControlCmd, AudioProfileSpec, CameraCapabilitiesReport, CameraControlCmd, CameraLensInfo,
     CameraStateSync, ChannelId, ClientAuth, ClientHello, ClipboardOrigin, ClipboardSet,
     ClockSyncPing, ClockSyncPong, ColorSpace, DeviceHealthReport, EphemeralKeypair, ExposureMode,
-    FileChunkPayload, FileFinishPayload, FileStartPayload, FocusMode, Frame, FrameFlags,
-    FrameHeader, HandshakeStatus, OperatingMode, ProtoError, RxCipher, ServerAuthAck, ServerHello,
-    SessionRole, SetOperatingModeAck, SetOperatingModeReq, TransportKind, TxCipher, VideoCodec,
-    VideoConfigPayload, VideoFeedbackPayload, WhiteBalanceMode, AUDIO_FLAG_MUTED,
-    AUDIO_FRAME_HEADER_LEN, HEADER_LEN, MAX_PAYLOAD_LEN, MSG_AUDIO_CONFIG, MSG_AUDIO_CONTROL_CMD,
-    MSG_AUDIO_FRAME, MSG_CAMERA_CAPABILITIES_REPORT, MSG_CAMERA_CONTROL_CMD,
-    MSG_CAMERA_STATE_SYNC, MSG_CLIENT_AUTH, MSG_CLIENT_HELLO, MSG_CLIPBOARD_SET,
-    MSG_CLOCK_SYNC_PING, MSG_CLOCK_SYNC_PONG, MSG_DEVICE_HEALTH_REPORT, MSG_FILE_CHUNK,
-    MSG_FILE_FINISH, MSG_FILE_START, MSG_SERVER_AUTH_ACK, MSG_SERVER_HELLO,
-    MSG_SET_OPERATING_MODE_ACK, MSG_SET_OPERATING_MODE_REQ, MSG_VIDEO_CONFIG, MSG_VIDEO_FEEDBACK,
-    MSG_VIDEO_FRAME, PROTOCOL_VERSION, VIDEO_FRAME_FLAG_FRONT_CAM, VIDEO_FRAME_FLAG_IDR,
-    VIDEO_FRAME_HEADER_LEN,
+    FocusMode, Frame, FrameFlags, FrameHeader, HandshakeStatus, OperatingMode, ProtoError,
+    RxCipher, ServerAuthAck, ServerHello, SessionRole, SetOperatingModeAck, SetOperatingModeReq,
+    TransportKind, TxCipher, VideoCodec, VideoConfigPayload, VideoFeedbackPayload,
+    WhiteBalanceMode, AUDIO_FLAG_MUTED, AUDIO_FRAME_HEADER_LEN, HEADER_LEN, MAX_PAYLOAD_LEN,
+    MSG_AUDIO_CONFIG, MSG_AUDIO_CONTROL_CMD, MSG_AUDIO_FRAME, MSG_CAMERA_CAPABILITIES_REPORT,
+    MSG_CAMERA_CONTROL_CMD, MSG_CAMERA_STATE_SYNC, MSG_CLIENT_AUTH, MSG_CLIENT_HELLO,
+    MSG_CLIPBOARD_SET, MSG_CLOCK_SYNC_PING, MSG_CLOCK_SYNC_PONG, MSG_DEVICE_HEALTH_REPORT,
+    MSG_SERVER_AUTH_ACK, MSG_SERVER_HELLO, MSG_SET_OPERATING_MODE_ACK, MSG_SET_OPERATING_MODE_REQ,
+    MSG_VIDEO_CONFIG, MSG_VIDEO_FEEDBACK, MSG_VIDEO_FRAME, PROTOCOL_VERSION,
+    VIDEO_FRAME_FLAG_FRONT_CAM, VIDEO_FRAME_FLAG_IDR, VIDEO_FRAME_HEADER_LEN,
 };
 use thiserror::Error;
 
@@ -281,20 +278,6 @@ fn format_camera_control_cmd(cmd: CameraControlCmd) -> Option<String> {
     }
 }
 
-struct ActiveFileRx {
-    transfer_id: u32,
-    kind: u8,
-    expected_size: u64,
-    expected_sha256: [u8; 32],
-    hasher: core_proto::Sha256Digest,
-    received_bytes: u64,
-    write_failed: bool,
-    filename: String,
-    tmp_path: PathBuf,
-    final_path: PathBuf,
-    file: Option<std::fs::File>,
-}
-
 #[derive(Clone)]
 struct SharedRxState {
     generation: Arc<AtomicU64>,
@@ -313,12 +296,10 @@ struct SharedRxState {
     camera_cmd_queue: Arc<Mutex<VecDeque<String>>>,
     pending_clipboard_rx: Arc<Mutex<Option<String>>>,
     last_clipboard_hash: Arc<AtomicU64>,
-    download_dir: Arc<Mutex<Option<PathBuf>>>,
-    completed_files: Arc<Mutex<VecDeque<(u8, String)>>>,
 }
 
 /// Thread-safe streaming session managing handshake, video/audio config/frame TX,
-/// control commands, and background RX for host feedback, scrcpy input, clipboard & files.
+/// control commands, and background RX for host feedback, scrcpy input, and clipboard.
 pub struct CoreSession {
     writer: Arc<Mutex<Option<ActiveWriter>>>,
     writer_shutdown: Arc<Mutex<Option<StreamShutdown>>>,
@@ -343,8 +324,6 @@ pub struct CoreSession {
     camera_cmd_queue: Arc<Mutex<VecDeque<String>>>,
     pending_clipboard_rx: Arc<Mutex<Option<String>>>,
     last_clipboard_hash: Arc<AtomicU64>,
-    download_dir: Arc<Mutex<Option<PathBuf>>>,
-    completed_files: Arc<Mutex<VecDeque<(u8, String)>>>,
     /// Incremented on every connect / listen / disconnect (listener & session epoch).
     generation: Arc<AtomicU64>,
     /// Incremented on every accepted/connected peer so stale RX threads never kill
@@ -382,17 +361,8 @@ impl CoreSession {
             camera_cmd_queue: Arc::new(Mutex::new(VecDeque::new())),
             pending_clipboard_rx: Arc::new(Mutex::new(None)),
             last_clipboard_hash: Arc::new(AtomicU64::new(0)),
-            download_dir: Arc::new(Mutex::new(None)),
-            completed_files: Arc::new(Mutex::new(VecDeque::new())),
             generation: Arc::new(AtomicU64::new(0)),
             conn_gen: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    pub fn set_download_dir(&self, dir: PathBuf) {
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut g) = self.download_dir.lock() {
-            *g = Some(dir);
         }
     }
 
@@ -511,14 +481,6 @@ impl CoreSession {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
-    }
-
-    /// Pops the next completed file transfer received over `Channel 6` as `(kind, abs_path)`.
-    pub fn poll_completed_file(&self) -> Option<(u8, String)> {
-        self.completed_files
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
     }
 
     /// Sends Android clipboard text to the Windows host on `Channel 6` (`MSG_CLIPBOARD_SET`).
@@ -1425,8 +1387,6 @@ impl CoreSession {
             camera_cmd_queue: Arc::clone(&self.camera_cmd_queue),
             pending_clipboard_rx: Arc::clone(&self.pending_clipboard_rx),
             last_clipboard_hash: Arc::clone(&self.last_clipboard_hash),
-            download_dir: Arc::clone(&self.download_dir),
-            completed_files: Arc::clone(&self.completed_files),
         }
     }
 
@@ -1454,9 +1414,6 @@ impl CoreSession {
         }
         if let Ok(mut c) = self.pending_clipboard_rx.lock() {
             *c = None;
-        }
-        if let Ok(mut f) = self.completed_files.lock() {
-            f.clear();
         }
         if let Ok(mut enc_guard) = self.audio_encoder.lock() {
             *enc_guard = None;
@@ -1555,7 +1512,6 @@ fn install_stream_shared(
     let _ = thread::Builder::new()
         .name("gubcam-rx".into())
         .spawn(move || {
-            let mut active_file: Option<ActiveFileRx> = None;
             loop {
                 if bg.generation.load(Ordering::Acquire) != gen
                     || bg.conn_gen.load(Ordering::Acquire) != my_conn_gen
@@ -1626,118 +1582,6 @@ fn install_stream_shared(
                                     if bg.last_clipboard_hash.swap(h, Ordering::AcqRel) != h {
                                         if let Ok(mut slot) = bg.pending_clipboard_rx.lock() {
                                             *slot = Some(msg.text);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        (ChannelId::ClipboardFile, MSG_FILE_START) => {
-                            if let Ok(start) = FileStartPayload::decode(&frame.payload) {
-                                if let Some(mut stale) = active_file.take() {
-                                    drop(stale.file.take());
-                                    let _ = std::fs::remove_file(&stale.tmp_path);
-                                }
-                                let raw_name = start
-                                    .filename
-                                    .rsplit(['/', '\\'])
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim();
-                                let safe_name = if raw_name.is_empty()
-                                    || raw_name == "."
-                                    || raw_name == ".."
-                                {
-                                    "gubcam_file.bin"
-                                } else {
-                                    raw_name
-                                };
-                                let base_dir = bg
-                                    .download_dir
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                                    .unwrap_or_else(std::env::temp_dir);
-                                let _ = std::fs::create_dir_all(&base_dir);
-                                let final_path = base_dir.join(safe_name);
-                                let tmp_path = base_dir.join(format!(
-                                    "{safe_name}.{}.part",
-                                    start.transfer_id
-                                ));
-                                match std::fs::File::create(&tmp_path) {
-                                    Ok(file) => {
-                                        active_file = Some(ActiveFileRx {
-                                            transfer_id: start.transfer_id,
-                                            kind: start.kind as u8,
-                                            expected_size: start.total_size,
-                                            expected_sha256: start.sha256,
-                                            hasher: core_proto::Sha256Digest::new(),
-                                            received_bytes: 0,
-                                            write_failed: false,
-                                            filename: safe_name.to_string(),
-                                            tmp_path,
-                                            final_path,
-                                            file: Some(file),
-                                        });
-                                    }
-                                    Err(_) => {
-                                        if let Ok(mut q) = bg.completed_files.lock() {
-                                            q.push_back((0u8, safe_name.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        (ChannelId::ClipboardFile, MSG_FILE_CHUNK) => {
-                            if let Ok(chunk) = FileChunkPayload::decode(&frame.payload) {
-                                if let Some(ref mut rx) = active_file {
-                                    if rx.transfer_id == chunk.transfer_id && !rx.write_failed {
-                                        if chunk.offset != rx.received_bytes {
-                                            rx.write_failed = true;
-                                        } else if let Some(file) = rx.file.as_mut() {
-                                            if file.write_all(&chunk.data).is_err() {
-                                                rx.write_failed = true;
-                                            } else {
-                                                rx.hasher.update(&chunk.data);
-                                                rx.received_bytes = rx
-                                                    .received_bytes
-                                                    .saturating_add(chunk.data.len() as u64);
-                                            }
-                                        } else {
-                                            rx.write_failed = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        (ChannelId::ClipboardFile, MSG_FILE_FINISH) => {
-                            if let Ok(fin) = FileFinishPayload::decode(&frame.payload) {
-                                if let Some(mut rx) = active_file.take() {
-                                    let file_opt = rx.file.take();
-                                    let sync_ok = file_opt
-                                        .as_ref()
-                                        .is_some_and(|f| f.sync_all().is_ok());
-                                    drop(file_opt);
-                                    let sha_ok = rx.expected_sha256 == [0u8; 32]
-                                        || rx.hasher.finalize() == rx.expected_sha256;
-                                    let complete_ok = rx.transfer_id == fin.transfer_id
-                                        && fin.ok
-                                        && !rx.write_failed
-                                        && rx.received_bytes == rx.expected_size
-                                        && sync_ok
-                                        && sha_ok;
-                                    if complete_ok
-                                        && std::fs::rename(&rx.tmp_path, &rx.final_path).is_ok()
-                                    {
-                                        if let Ok(mut q) = bg.completed_files.lock() {
-                                            q.push_back((
-                                                rx.kind,
-                                                rx.final_path.to_string_lossy().into_owned(),
-                                            ));
-                                        }
-                                    } else {
-                                        let _ = std::fs::remove_file(&rx.tmp_path);
-                                        if let Ok(mut q) = bg.completed_files.lock() {
-                                            q.push_back((0u8, rx.filename));
                                         }
                                     }
                                 }
@@ -1859,11 +1703,6 @@ fn install_stream_shared(
                         break;
                     }
                 }
-            }
-
-            if let Some(mut stale) = active_file.take() {
-                drop(stale.file.take());
-                let _ = std::fs::remove_file(&stale.tmp_path);
             }
 
             if bg.generation.load(Ordering::Acquire) == gen
@@ -2428,16 +2267,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_tcp_scrcpy_input_clipboard_and_file_transfer() {
+    fn loopback_tcp_scrcpy_input_and_clipboard() {
         use core_proto::{
-            FileTransferKind, SystemControlEvent, TextInjectEvent, MSG_SYSTEM_CONTROL,
-            MSG_TEXT_INJECT,
+            SystemControlEvent, TextInjectEvent, MSG_SYSTEM_CONTROL, MSG_TEXT_INJECT,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
-        let tmp_dir = std::env::temp_dir().join(format!("gubcam_ac_rx_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept");
@@ -2491,42 +2327,6 @@ mod tests {
                 )
                 .unwrap(),
             );
-
-            // Send small file transfer
-            let start = FileStartPayload {
-                transfer_id: 42,
-                kind: FileTransferKind::Download,
-                total_size: 11,
-                sha256: [0; 32],
-                filename: "hello.txt".into(),
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(ChannelId::ClipboardFile, FrameFlags::NONE, MSG_FILE_START, 0, 2, start.encode().unwrap())
-                    .unwrap(),
-            );
-            let chunk = FileChunkPayload {
-                transfer_id: 42,
-                offset: 0,
-                data: Bytes::from_static(b"hello world"),
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(ChannelId::ClipboardFile, FrameFlags::NONE, MSG_FILE_CHUNK, 0, 3, chunk.encode())
-                    .unwrap(),
-            );
-            let fin = FileFinishPayload {
-                transfer_id: 42,
-                ok: true,
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(ChannelId::ClipboardFile, FrameFlags::NONE, MSG_FILE_FINISH, 0, 4, fin.encode())
-                    .unwrap(),
-            );
             sock.flush().unwrap();
 
             // Read Android clipboard reply
@@ -2541,14 +2341,12 @@ mod tests {
         });
 
         let session = CoreSession::new();
-        session.set_download_dir(tmp_dir.clone());
         session
             .connect_wifi("127.0.0.1", port, "ScrcpyPhone")
             .expect("connect");
 
         let mut events = Vec::new();
         let mut clip_rx = None;
-        let mut file_rx = None;
         for _ in 0..80 {
             while let Some(ev) = session.poll_scrcpy_event() {
                 events.push(ev);
@@ -2556,10 +2354,7 @@ mod tests {
             if clip_rx.is_none() {
                 clip_rx = session.take_remote_clipboard_text();
             }
-            if file_rx.is_none() {
-                file_rx = session.poll_completed_file();
-            }
-            if events.len() >= 2 && clip_rx.is_some() && file_rx.is_some() {
+            if events.len() >= 2 && clip_rx.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
@@ -2568,16 +2363,12 @@ mod tests {
         assert_eq!(events[0].0, core_proto::MSG_TEXT_INJECT);
         assert_eq!(events[1].0, core_proto::MSG_SYSTEM_CONTROL);
         assert_eq!(clip_rx.as_deref(), Some("PC-Clipboard-Text"));
-        let (kind, file_path) = file_rx.expect("completed file");
-        assert_eq!(kind, 1);
-        assert_eq!(std::fs::read(&file_path).unwrap(), b"hello world");
 
         session
             .send_clipboard_text("Android-Reply", false)
             .expect("send clipboard");
         session.disconnect();
         server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -2846,112 +2637,5 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         session.disconnect();
         server.join().unwrap();
-    }
-
-    #[test]
-    fn file_transfer_rejects_truncated_file_and_cleans_part() {
-        let dl_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("build")
-            .join("test_tmp")
-            .join("android_dl_trunc");
-        let _ = std::fs::remove_dir_all(&dl_dir);
-        let _ = std::fs::create_dir_all(&dl_dir);
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-
-        let server = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().expect("accept");
-            let (_ch, mut tx, _rx) =
-                mock_server_handshake(&mut sock, "host-uuid-file", "Test Host");
-            let start = FileStartPayload {
-                transfer_id: 77,
-                kind: core_proto::FileTransferKind::Download,
-                total_size: 100,
-                sha256: [0u8; 32],
-                filename: "truncated.bin".to_string(),
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(
-                    ChannelId::ClipboardFile,
-                    FrameFlags::NONE,
-                    MSG_FILE_START,
-                    0,
-                    1,
-                    start.encode().unwrap(),
-                )
-                .unwrap(),
-            );
-            let chunk = FileChunkPayload {
-                transfer_id: 77,
-                offset: 0,
-                data: Bytes::from_static(&[1u8; 10]),
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(
-                    ChannelId::ClipboardFile,
-                    FrameFlags::NONE,
-                    MSG_FILE_CHUNK,
-                    0,
-                    2,
-                    chunk.encode(),
-                )
-                .unwrap(),
-            );
-            let fin = FileFinishPayload {
-                transfer_id: 77,
-                ok: true,
-            };
-            write_enc(
-                &mut sock,
-                &mut tx,
-                &Frame::new(
-                    ChannelId::ClipboardFile,
-                    FrameFlags::NONE,
-                    MSG_FILE_FINISH,
-                    0,
-                    3,
-                    fin.encode(),
-                )
-                .unwrap(),
-            );
-            sock.flush().unwrap();
-            thread::sleep(Duration::from_millis(80));
-        });
-
-        let session = CoreSession::new();
-        session.set_download_dir(dl_dir.clone());
-        session
-            .connect_wifi("127.0.0.1", port, "FilePhone")
-            .expect("connect");
-
-        let mut completed = None;
-        for _ in 0..80 {
-            if let Some(ev) = session.poll_completed_file() {
-                completed = Some(ev);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        assert_eq!(completed, Some((0u8, "truncated.bin".to_string())));
-        assert!(
-            !dl_dir.join("truncated.bin").exists(),
-            "truncated file must not be moved to final path"
-        );
-        assert!(
-            !dl_dir.join("truncated.bin.77.part").exists(),
-            "temporary .part file must be deleted"
-        );
-
-        session.disconnect();
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dl_dir);
     }
 }

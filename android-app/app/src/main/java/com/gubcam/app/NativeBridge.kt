@@ -107,9 +107,6 @@ object NativeBridge {
     external fun getLastMicPeakDbfsX100(): Int
 
     @JvmStatic
-    external fun setDownloadDir(path: String)
-
-    @JvmStatic
     external fun sendClipboardText(text: String, autoPaste: Boolean): Boolean
 
     @JvmStatic
@@ -117,9 +114,6 @@ object NativeBridge {
 
     @JvmStatic
     external fun pollScrcpyEvent(): ByteArray
-
-    @JvmStatic
-    external fun pollCompletedFile(): String
 
     @JvmStatic
     external fun pollCameraCommand(): String

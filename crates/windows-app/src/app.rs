@@ -51,7 +51,6 @@ use crate::net::{
     AtomicVuMeter, ConnectionState, LatestFrameSlot, NetCommand, SharedDspState, TrayCommand,
     VCamInstallOutcome, VCamOpKind,
 };
-use crate::recorder::{resolve_captures_dir_with_custom, save_rgba_png_unique};
 use crate::renderer::{
     choose_preferred_alpha_mode, choose_preferred_surface_format, ColorGradeParams, VideoRenderer,
 };
@@ -60,7 +59,7 @@ use crate::scrcpy_host::{
     spawn_scrcpy_loopback_sender, window_pos_to_norm_uv, winit_key_to_android_keycode,
     winit_modifiers_to_android_meta, write_clipboard_text,
 };
-use crate::settings::{pick_folder_dialog, AppSettings};
+use crate::settings::AppSettings;
 use crate::telemetry::{TelemetrySnapshot, ThermalGuard, ThrottleLevel};
 use crate::tray::SystemTray;
 use crate::vcam_host::VCamHostBridge;
@@ -337,9 +336,6 @@ pub struct GubCamApp {
     diag_pacer_reanchors: u32,
     diag_pacer_catchups: u32,
 
-    // Recording codec override (None = remux active stream)
-    recording_codec: Option<VideoCodec>,
-    pre_record_stream_codec: Option<VideoCodec>,
     screen_audio_to_speakers: bool,
 
     // Loopback H.264 self-test sender state
@@ -363,9 +359,9 @@ pub struct GubCamApp {
     scrcpy_stay_awake: bool,
     scrcpy_input_sent: u64,
     scrcpy_last_event: String,
-    file_transfer_status: String,
     last_clipboard_hash: u64,
     clipboard_seq: u64,
+    last_clipboard_poll_at: Instant,
     preview_pointer_down: bool,
     preview_pinch_center: Option<(f32, f32)>,
     preview_pinch_active: bool,
@@ -398,7 +394,7 @@ pub struct GubCamApp {
     vcam_prompt_dont_show_again: bool,
     vcam_op_in_progress: Option<VCamOpKind>,
 
-    // Stage 7 Camera, Color Grading, LUT, Recording, Telemetry, Hotkeys & Multi-device state
+    // Stage 7 Camera, Color Grading, LUT, Telemetry, Hotkeys & Multi-device state
     grade: ColorGradeParams,
     selected_lut_preset: LutPreset,
     custom_luts: Vec<(String, PathBuf)>,
@@ -410,10 +406,6 @@ pub struct GubCamApp {
     telemetry: TelemetrySnapshot,
     thermal_guard: ThermalGuard,
     show_telemetry_hud: bool,
-    recording_active: bool,
-    recording_duration_secs: u64,
-    recording_bytes: u64,
-    recording_path: Option<PathBuf>,
     hotkeys: Option<GlobalHotkeys>,
     devices: DeviceRegistry,
     focus_reticle: Option<(Pos2, Instant)>,
@@ -600,12 +592,6 @@ impl GubCamApp {
             diag_ren_max_us: 0,
             diag_pacer_reanchors: 0,
             diag_pacer_catchups: 0,
-            recording_codec: if host_supports_hevc {
-                settings.recording_codec
-            } else {
-                settings.recording_codec.filter(|&c| c != VideoCodec::Hevc)
-            },
-            pre_record_stream_codec: None,
             screen_audio_to_speakers: settings.screen_audio_to_speakers,
             loopback_stop: None,
             loopback_thread: None,
@@ -621,9 +607,9 @@ impl GubCamApp {
             scrcpy_stay_awake: false,
             scrcpy_input_sent: 0,
             scrcpy_last_event: "None".to_string(),
-            file_transfer_status: String::new(),
             last_clipboard_hash: 0,
             clipboard_seq: 1,
+            last_clipboard_poll_at: Instant::now(),
             preview_pointer_down: false,
             preview_pinch_center: None,
             preview_pinch_active: false,
@@ -674,10 +660,6 @@ impl GubCamApp {
                 settings.thermal_guard_enabled,
             ),
             show_telemetry_hud: settings.show_telemetry_hud,
-            recording_active: false,
-            recording_duration_secs: 0,
-            recording_bytes: 0,
-            recording_path: None,
             hotkeys: None,
             devices: DeviceRegistry::new(),
             focus_reticle: None,
@@ -1385,20 +1367,40 @@ impl GubCamApp {
         let _ = self.net_tx.try_send(NetCommand::SendScrcpySystem(ev));
     }
 
-    fn send_clipboard_from_pc(&mut self) {
-        if let Some(text) = read_clipboard_text() {
-            let h = clipboard_text_hash(&text);
-            self.last_clipboard_hash = h;
-            let seq = self.clipboard_seq;
-            self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
-            let _ = self.net_tx.try_send(NetCommand::SendClipboard(ClipboardSet {
-                sequence_id: seq,
-                origin: ClipboardOrigin::Pc,
-                auto_paste: false,
-                text,
-            }));
-            self.scrcpy_last_event = "Clipboard synced -> Android".to_string();
+    fn send_clipboard_from_pc(&mut self, auto_paste: bool) -> bool {
+        let Some(text) = read_clipboard_text() else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
         }
+        let h = clipboard_text_hash(&text);
+        if !auto_paste && h == self.last_clipboard_hash {
+            return false;
+        }
+        self.last_clipboard_hash = h;
+        let seq = self.clipboard_seq;
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        let is_usb_scrcpy = self.transport_label.contains("scrcpy");
+        let _ = self.net_tx.try_send(NetCommand::SendClipboard(ClipboardSet {
+            sequence_id: seq,
+            origin: ClipboardOrigin::Pc,
+            auto_paste: auto_paste && is_usb_scrcpy,
+            text: text.clone(),
+        }));
+        if auto_paste && !is_usb_scrcpy {
+            // Wi-Fi Screen Mirror: inject text directly into the focused input node
+            // via AccessibilityService in addition to updating Android's clipboard.
+            let _ = self
+                .net_tx
+                .try_send(NetCommand::SendScrcpyText(TextInjectEvent { text }));
+        }
+        self.scrcpy_last_event = if auto_paste {
+            "Clipboard pasted -> Android".to_string()
+        } else {
+            "Clipboard synced -> Android".to_string()
+        };
+        true
     }
 
     fn switch_operating_mode(&mut self, mode: OperatingMode) {
@@ -1789,33 +1791,6 @@ impl GubCamApp {
         ((db + 60.0) / 60.0).clamp(0.0, 1.0)
     }
 
-    fn format_capture_timestamp() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let days = (secs / 86_400) as i64;
-        let sod = secs % 86_400;
-        let hh = sod / 3600;
-        let mm = (sod % 3600) / 60;
-        let ss = sod % 60;
-        // Howard Hinnant civil-from-days algorithm (UTC)
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let mut y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        if m <= 2 {
-            y += 1;
-        }
-        format!("{y:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
-    }
-
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
         if let Some(main) = &self.main_win {
@@ -1914,100 +1889,6 @@ impl GubCamApp {
         }
     }
 
-    fn toggle_recording(&mut self) {
-        if self.recording_active {
-            let _ = self.net_tx.try_send(NetCommand::StopRecording);
-        } else {
-            let s = strings(self.m3e.lang);
-            if self.operating_mode == OperatingMode::AudioOnly {
-                self.show_toast(s.toast_rec_audio_only);
-                return;
-            }
-            if !matches!(
-                self.conn_state,
-                ConnectionState::Connected | ConnectionState::Streaming
-            ) {
-                self.show_toast(s.toast_rec_empty);
-                return;
-            }
-            let mut expected_codec = None;
-            if let Some(rec_codec) = self.recording_codec {
-                let can_use = rec_codec == VideoCodec::H264 || self.host_supports_hevc;
-                if can_use && rec_codec != self.video_codec {
-                    self.pre_record_stream_codec = Some(self.video_codec);
-                    self.video_codec = rec_codec;
-                    expected_codec = Some(rec_codec);
-                    let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
-                        CameraControlCmd::SetStreamFormat {
-                            width: self.video_width,
-                            height: self.video_height,
-                            fps: self.video_fps,
-                            codec: rec_codec,
-                            bitrate_kbps: self.video_bitrate_kbps,
-                        },
-                    ));
-                }
-            }
-            let (vid_w, vid_h) = self
-                .renderer
-                .as_ref()
-                .map(|r| r.video_dimensions())
-                .unwrap_or((1280, 720));
-            let fps = if self.measured_fps >= 10.0 {
-                self.measured_fps.round().clamp(15.0, 120.0) as u16
-            } else {
-                30
-            };
-            let dir = resolve_captures_dir_with_custom(
-                self.config.portable,
-                &self.config.data_dir,
-                self.settings.captures_dir.as_deref(),
-            );
-            let stem = format!("GubCam_{}", Self::format_capture_timestamp());
-            let _ = self.net_tx.try_send(NetCommand::StartRecording {
-                dir,
-                stem,
-                width: vid_w.min(u16::MAX as u32) as u16,
-                height: vid_h.min(u16::MAX as u32) as u16,
-                fps,
-                expected_codec,
-            });
-        }
-    }
-
-    fn take_screenshot(&mut self) {
-        let capture = self
-            .renderer
-            .as_mut()
-            .map(|r| r.capture_master_rgba_sync());
-        match capture {
-            Some(Ok((w, h, rgba))) => {
-                let dir = resolve_captures_dir_with_custom(
-                    self.config.portable,
-                    &self.config.data_dir,
-                    self.settings.captures_dir.as_deref(),
-                );
-                let stem = format!("GubCam_{}", Self::format_capture_timestamp());
-                match save_rgba_png_unique(&dir, &stem, w, h, &rgba) {
-                    Ok(path) => {
-                        tracing::info!(path = %path.display(), w, h, "Screenshot saved");
-                        let msg = strings(self.m3e.lang).toast_shot_saved;
-                        self.show_toast(msg);
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to save screenshot PNG");
-                        self.show_toast(err);
-                    }
-                }
-            }
-            Some(Err(err)) => {
-                tracing::warn!(error = %err, "Failed to capture master RGBA for screenshot");
-                self.show_toast(err);
-            }
-            None => {}
-        }
-    }
-
     fn sync_privacy_and_freeze(&mut self, privacy: bool, freeze: bool) {
         self.vcam.set_privacy_shield(privacy);
         self.vcam.set_freeze_frame(freeze);
@@ -2084,7 +1965,6 @@ impl GubCamApp {
         let scrcpy_stay_awake = self.scrcpy_stay_awake;
         let scrcpy_input_sent = self.scrcpy_input_sent;
         let scrcpy_last_event = self.scrcpy_last_event.clone();
-        let file_transfer_status = self.file_transfer_status.clone();
         let mut preview_pointer_down = self.preview_pointer_down;
         let mut preview_pinch_center = self.preview_pinch_center;
         let mut preview_pinch_active = self.preview_pinch_active;
@@ -2215,8 +2095,6 @@ impl GubCamApp {
         let show_telemetry_hud = self.show_telemetry_hud;
         let telemetry = self.telemetry.clone();
         let thermal_guard_enabled = self.thermal_guard.enabled;
-        let recording_active = self.recording_active;
-        let recording_duration_secs = self.recording_duration_secs;
         let focus_reticle = self.focus_reticle;
         let toast_active = self.toast.clone();
 
@@ -2245,13 +2123,6 @@ impl GubCamApp {
         let mut text_actions: Vec<String> = Vec::new();
         let mut preview_canvas_rect: Option<Rect> = None;
 
-        let captures_dir_resolved = resolve_captures_dir_with_custom(
-            self.config.portable,
-            &self.config.data_dir,
-            self.settings.captures_dir.as_deref(),
-        );
-        let captures_dir_display = captures_dir_resolved.to_string_lossy().into_owned();
-        let has_custom_captures_dir = self.settings.captures_dir.is_some();
         let camera_caps_ref = self.camera_caps.as_ref();
         let active_camera_id = self.active_camera_id.clone();
         let video_width = self.video_width;
@@ -2314,7 +2185,6 @@ impl GubCamApp {
             portable,
             transport_label: &transport_label,
             status_detail: &status_detail,
-            file_transfer_status: &file_transfer_status,
             audio_status: &audio_status,
             active_audio_cfg,
             grade,
@@ -2336,10 +2206,7 @@ impl GubCamApp {
             video_fps,
             video_bitrate_kbps,
             video_codec,
-            recording_codec: self.recording_codec,
             host_supports_hevc,
-            captures_dir_display: &captures_dir_display,
-            has_custom_captures_dir,
             dsp_cfg,
             self_monitor_enabled,
             screen_audio_to_speakers: self.screen_audio_to_speakers,
@@ -2948,7 +2815,6 @@ impl GubCamApp {
                                 dsp_cfg.muted,
                                 vcam_privacy,
                                 cf_open,
-                                recording_active,
                                 scrcpy_stay_awake,
                                 camera_caps_ref,
                                 &active_camera_id,
@@ -3215,46 +3081,7 @@ impl GubCamApp {
                                     );
                                     next_pill_x = th_rect.max.x + 8.0;
                                 }
-
-                                // Top-left ● REC MM:SS pill ONLY while recording is active
-                                if recording_active {
-                                    let mins = recording_duration_secs / 60;
-                                    let secs = recording_duration_secs % 60;
-                                    let rec_label = format!("REC {mins:02}:{secs:02}");
-                                    let rec_g = ui.painter().layout_no_wrap(
-                                        rec_label.clone(),
-                                        FontId::proportional(11.5),
-                                        scheme.on_error_container,
-                                    );
-                                    let rec_rect = Rect::from_min_size(
-                                        Pos2::new(next_pill_x, resp.rect.min.y + 14.0),
-                                        Vec2::new(rec_g.size().x + 28.0, 24.0),
-                                    );
-                                    let pulse = if !m3e_ref.reduced_motion {
-                                        let t = ui.ctx().input(|i| i.time) as f32;
-                                        ui.ctx().request_repaint_after(Duration::from_millis(80));
-                                        0.45 + 0.55 * (0.5 + 0.5 * (t * 4.5).sin())
-                                    } else {
-                                        1.0
-                                    };
-                                    ui.painter().rect_filled(
-                                        rec_rect,
-                                        CornerRadius::same(12),
-                                        with_alpha(scheme.error_container, 0.92),
-                                    );
-                                    ui.painter().circle_filled(
-                                        Pos2::new(rec_rect.min.x + 11.0, rec_rect.center().y),
-                                        4.0,
-                                        with_alpha(scheme.error, pulse),
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(rec_rect.min.x + 20.0, rec_rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        rec_label,
-                                        FontId::proportional(11.5),
-                                        scheme.on_error_container,
-                                    );
-                                }
+                                let _ = next_pill_x;
 
                                 // Preserve full ScreenMirror touch / pinch / scroll / key / text forwarding
                                 if current_mode == OperatingMode::ScreenMirror
@@ -3397,8 +3224,16 @@ impl GubCamApp {
                                                 i.modifiers.ctrl || i.modifiers.alt;
                                             for ev in &i.events {
                                                 match ev {
+                                                    egui::Event::Paste(_)
+                                                    | egui::Event::Copy
+                                                    | egui::Event::Cut => {
+                                                        // Handled layout-independently in WindowEvent::KeyboardInput.
+                                                    }
                                                     egui::Event::Text(t)
-                                                        if !t.is_empty() && !shortcut_mod =>
+                                                        if !t.is_empty()
+                                                            && !shortcut_mod
+                                                            && !t.contains('\r')
+                                                            && !t.contains('\n') =>
                                                     {
                                                         text_actions.push(t.clone());
                                                     }
@@ -3409,6 +3244,19 @@ impl GubCamApp {
                                                         modifiers,
                                                         ..
                                                     } => {
+                                                        if modifiers.ctrl
+                                                            && !modifiers.alt
+                                                            && matches!(
+                                                                *key,
+                                                                Key::A
+                                                                    | Key::C
+                                                                    | Key::X
+                                                                    | Key::V
+                                                            )
+                                                        {
+                                                            // Handled layout-independently via physical key in KeyboardInput.
+                                                            continue;
+                                                        }
                                                         let send_as_key = modifiers.ctrl
                                                             || modifiers.alt
                                                             || is_non_printable_control_key(*key);
@@ -3524,12 +3372,6 @@ impl GubCamApp {
             if d_res.set_stream_format.is_some() {
                 drawer_actions.set_stream_format = d_res.set_stream_format;
             }
-            if d_res.set_recording_codec.is_some() {
-                drawer_actions.set_recording_codec = d_res.set_recording_codec;
-            }
-            drawer_actions.choose_captures_dir |= d_res.choose_captures_dir;
-            drawer_actions.open_captures_dir |= d_res.open_captures_dir;
-            drawer_actions.reset_captures_dir |= d_res.reset_captures_dir;
             if d_res.set_torch.is_some() {
                 drawer_actions.set_torch = d_res.set_torch;
             }
@@ -3900,14 +3742,6 @@ impl GubCamApp {
         if toolbar_actions.toggle_clean_feed {
             toggle_clean_feed = true;
         }
-        if toolbar_actions.toggle_record {
-            self.toggle_recording();
-            request_ui_redraw = true;
-        }
-        if toolbar_actions.take_screenshot {
-            self.take_screenshot();
-            request_ui_redraw = true;
-        }
         if toolbar_actions.toggle_pin {
             self.m3e.toolbar_pinned = !self.m3e.toolbar_pinned;
             self.m3e.record_pointer_activity();
@@ -4137,7 +3971,7 @@ impl GubCamApp {
                             .or_else(|| {
                                 lens.resolutions
                                     .iter()
-                                    .max_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
+                                    .min_by_key(|&&(w, h)| u64::from(w) * u64::from(h))
                             })
                         {
                             self.video_width = cw;
@@ -4153,7 +3987,7 @@ impl GubCamApp {
                         .iter()
                         .filter(|&&f| f <= pref_fps)
                         .max()
-                        .or_else(|| lens.fps_options.iter().max())
+                        .or_else(|| lens.fps_options.iter().min())
                     {
                         self.video_fps = cfps;
                     }
@@ -4216,38 +4050,6 @@ impl GubCamApp {
                     use_hevc: scrcpy_hevc,
                 });
             }
-            request_ui_redraw = true;
-        }
-        if let Some(rec_codec) = drawer_actions.set_recording_codec {
-            self.recording_codec = rec_codec;
-            self.settings.recording_codec = rec_codec;
-            self.settings.save(&self.config.data_dir);
-            request_ui_redraw = true;
-        }
-        if drawer_actions.choose_captures_dir {
-            let pxy = self.proxy.clone();
-            let initial = resolve_captures_dir_with_custom(
-                self.config.portable,
-                &self.config.data_dir,
-                self.settings.captures_dir.as_deref(),
-            );
-            std::thread::spawn(move || {
-                if let Some(dir) = pick_folder_dialog(Some(&initial)) {
-                    let _ = pxy.send_event(AppEvent::CapturesDirPicked(dir));
-                }
-            });
-        }
-        if drawer_actions.open_captures_dir {
-            let dir = resolve_captures_dir_with_custom(
-                self.config.portable,
-                &self.config.data_dir,
-                self.settings.captures_dir.as_deref(),
-            );
-            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
-        }
-        if drawer_actions.reset_captures_dir {
-            self.settings.captures_dir = None;
-            self.settings.save(&self.config.data_dir);
             request_ui_redraw = true;
         }
         if let Some(torch) = drawer_actions.set_torch {
@@ -4621,7 +4423,7 @@ impl GubCamApp {
             });
         }
         if drawer_actions.sync_clipboard {
-            self.send_clipboard_from_pc();
+            self.send_clipboard_from_pc(false);
         }
         if drawer_actions.send_text_input && !self.scrcpy_text_input.is_empty() {
             let text = std::mem::take(&mut self.scrcpy_text_input);
@@ -4800,7 +4602,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         }
                         self.devices.remove_disconnected_real();
                         self.waiting_for_mode_video_config_until = None;
-                        self.pre_record_stream_codec = None;
                         self.thermal_guard.reset();
                         self.reset_perf_telemetry();
                         self.clear_live_preview();
@@ -5003,14 +4804,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     }
                 }
             }
-            AppEvent::FileTransferStatus(msg) => {
-                self.file_transfer_status = msg;
-                if let Some(main) = &self.main_win {
-                    if !main.minimized {
-                        main.window.request_redraw();
-                    }
-                }
-            }
             AppEvent::TrayCommand(cmd) => match cmd {
                 TrayCommand::ToggleWindow => {
                     self.toggle_main_window_visibility();
@@ -5102,12 +4895,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                             main.window.request_redraw();
                         }
                     }
-                }
-                HotkeyAction::ToggleRecording => {
-                    self.toggle_recording();
-                }
-                HotkeyAction::TakeScreenshot => {
-                    self.take_screenshot();
                 }
                 HotkeyAction::ToggleTorch => {
                     self.torch_enabled = !self.torch_enabled;
@@ -5204,16 +4991,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     self.grade.mirror_y = sync.mirror_y;
                     self.apply_grade_and_rerender();
                 }
-                if let Some(main) = &self.main_win {
-                    if !main.minimized {
-                        main.window.request_redraw();
-                    }
-                }
-            }
-            AppEvent::CapturesDirPicked(dir) => {
-                self.settings.captures_dir = Some(dir.clone());
-                self.settings.save(&self.config.data_dir);
-                self.show_toast(dir.to_string_lossy().into_owned());
                 if let Some(main) = &self.main_win {
                     if !main.minimized {
                         main.window.request_redraw();
@@ -5340,53 +5117,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 self.telemetry.rtt_ms = rtt_ms.max(0.0);
                 if !self.is_live_video_streaming() && self.show_telemetry_hud {
                     self.request_main_redraw_paced();
-                }
-            }
-            AppEvent::RecordingStatusChanged {
-                active,
-                duration_secs,
-                bytes,
-                path,
-                error,
-            } => {
-                let was_active = self.recording_active;
-                self.recording_active = active;
-                self.recording_duration_secs = duration_secs;
-                self.recording_bytes = bytes;
-                self.recording_path = path.clone();
-                let s = strings(self.m3e.lang);
-                if !was_active && active {
-                    self.show_toast(s.toast_rec_started);
-                } else if !active {
-                    if let Some(err) = error {
-                        let msg = if err.contains("No video keyframe") {
-                            s.toast_rec_empty.to_string()
-                        } else {
-                            format!("{}: {err}", s.toast_rec_error)
-                        };
-                        self.show_toast(msg);
-                    } else if was_active && path.is_some() {
-                        self.show_toast(s.toast_rec_saved);
-                    }
-                    if let Some(prev_codec) = self.pre_record_stream_codec.take() {
-                        if prev_codec != self.video_codec {
-                            self.video_codec = prev_codec;
-                            let _ = self.net_tx.try_send(NetCommand::SendCameraControl(
-                                CameraControlCmd::SetStreamFormat {
-                                    width: self.video_width,
-                                    height: self.video_height,
-                                    fps: self.video_fps,
-                                    codec: prev_codec,
-                                    bitrate_kbps: self.video_bitrate_kbps,
-                                },
-                            ));
-                        }
-                    }
-                }
-                if let Some(main) = &self.main_win {
-                    if !main.minimized {
-                        main.window.request_redraw();
-                    }
                 }
             }
             AppEvent::AccessKit(ak_event) => {
@@ -5591,15 +5321,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         }
                     }
                 }
-                WindowEvent::DroppedFile(path) => {
-                    self.file_transfer_status = format!("Transferring: {}", path.display());
-                    let _ = self.net_tx.try_send(NetCommand::SendDroppedFiles(vec![path]));
-                    if let Some(main) = &self.main_win {
-                        if !main.minimized {
-                            main.window.request_redraw();
-                        }
-                    }
-                }
                 WindowEvent::ModifiersChanged(mods) => {
                     self.main_mods = mods.state();
                 }
@@ -5609,28 +5330,51 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                         .as_ref()
                         .is_some_and(|m| m.egui_ctx.egui_wants_keyboard_input());
                     if self.operating_mode == OperatingMode::ScreenMirror
-                        && self.transport_label.contains("scrcpy")
                         && !self.m3e.qr_modal_open
                         && !self.m3e.settings_drawer_open
                         && !main_egui_wants_kb
                     {
                         if let Some(kc) = winit_key_to_android_keycode(&event.physical_key) {
-                            let is_app_shortcut = self.main_mods.control_key()
-                                && self.main_mods.alt_key();
-                            if !is_app_shortcut {
-                                let ev = KeyCodeEvent {
-                                    action: if event.state == ElementState::Pressed {
-                                        KeyAction::Down
-                                    } else {
-                                        KeyAction::Up
-                                    },
-                                    flags: 0,
-                                    repeat: u16::from(event.repeat),
-                                    android_keycode: kc,
-                                    meta_state: winit_modifiers_to_android_meta(self.main_mods),
-                                };
-                                self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
-                                let _ = self.net_tx.try_send(NetCommand::SendScrcpyKey(ev));
+                            let is_ctrl_only = self.main_mods.control_key()
+                                && !self.main_mods.alt_key();
+                            if kc == 50 && is_ctrl_only {
+                                // Ctrl+V (layout-independent): push PC clipboard to Android and paste.
+                                if event.state == ElementState::Pressed && !event.repeat {
+                                    self.send_clipboard_from_pc(true);
+                                }
+                            } else if self.transport_label.contains("scrcpy") {
+                                let is_app_shortcut = self.main_mods.control_key()
+                                    && self.main_mods.alt_key();
+                                if !is_app_shortcut {
+                                    let ev = KeyCodeEvent {
+                                        action: if event.state == ElementState::Pressed {
+                                            KeyAction::Down
+                                        } else {
+                                            KeyAction::Up
+                                        },
+                                        flags: 0,
+                                        repeat: u16::from(event.repeat),
+                                        android_keycode: kc,
+                                        meta_state: winit_modifiers_to_android_meta(self.main_mods),
+                                    };
+                                    self.scrcpy_input_sent =
+                                        self.scrcpy_input_sent.wrapping_add(1);
+                                    let _ = self.net_tx.try_send(NetCommand::SendScrcpyKey(ev));
+                                }
+                            } else if is_ctrl_only && matches!(kc, 29 | 31 | 52) {
+                                // Wi-Fi Screen Mirror: layout-independent Ctrl+A / Ctrl+C / Ctrl+X.
+                                if event.state == ElementState::Pressed && !event.repeat {
+                                    let ev = KeyCodeEvent {
+                                        action: KeyAction::Down,
+                                        flags: 0,
+                                        repeat: 0,
+                                        android_keycode: kc,
+                                        meta_state: winit_modifiers_to_android_meta(self.main_mods),
+                                    };
+                                    self.scrcpy_input_sent =
+                                        self.scrcpy_input_sent.wrapping_add(1);
+                                    let _ = self.net_tx.try_send(NetCommand::SendScrcpyKey(ev));
+                                }
                             }
                         }
                     }
@@ -5707,10 +5451,6 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                             cf.window.request_redraw();
                         }
                     }
-                }
-                WindowEvent::DroppedFile(path) => {
-                    self.file_transfer_status = format!("Transferring: {}", path.display());
-                    let _ = self.net_tx.try_send(NetCommand::SendDroppedFiles(vec![path]));
                 }
                 WindowEvent::ModifiersChanged(mods) => {
                     self.cf_mods = mods.state();
@@ -5862,6 +5602,15 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if self.cf_accept_input && self.operating_mode == OperatingMode::ScreenMirror {
+                        if self.cf_mods.control_key()
+                            && !self.cf_mods.alt_key()
+                            && winit_key_to_android_keycode(&event.physical_key) == Some(50)
+                        {
+                            if event.state == ElementState::Pressed && !event.repeat {
+                                self.send_clipboard_from_pc(true);
+                            }
+                            return;
+                        }
                         if self.transport_label.contains("scrcpy") {
                             if let Some(kc) = winit_key_to_android_keycode(&event.physical_key) {
                                 let ev = KeyCodeEvent {
@@ -6100,16 +5849,30 @@ impl ApplicationHandler<AppEvent> for GubCamApp {
                     next_wakeup = Some(next_wakeup.map_or(t, |cur| cur.min(t)));
                 }
             }
-            if self.recording_active && !self.m3e.reduced_motion {
-                let t = now + Duration::from_millis(80);
-                next_wakeup = Some(next_wakeup.map_or(t, |cur| cur.min(t)));
-            }
             if let Some(until) = self.m3e.qr_copied_until {
                 if now >= until {
                     self.m3e.qr_copied_until = None;
                     request_main_redraw = true;
                 } else {
                     next_wakeup = Some(next_wakeup.map_or(until, |cur| cur.min(until)));
+                }
+            }
+
+            if self.operating_mode == OperatingMode::ScreenMirror
+                && matches!(
+                    self.conn_state,
+                    ConnectionState::Connected | ConnectionState::Streaming
+                )
+                && !self.is_loopback_running()
+            {
+                let poll_due = self.last_clipboard_poll_at + Duration::from_millis(600);
+                if now >= poll_due {
+                    self.last_clipboard_poll_at = now;
+                    self.send_clipboard_from_pc(false);
+                    let next_poll = now + Duration::from_millis(600);
+                    next_wakeup = Some(next_wakeup.map_or(next_poll, |cur| cur.min(next_poll)));
+                } else {
+                    next_wakeup = Some(next_wakeup.map_or(poll_due, |cur| cur.min(poll_due)));
                 }
             }
 

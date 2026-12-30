@@ -1,12 +1,14 @@
-//! Zero-dependency persistent settings (`<data_dir>/settings.cfg`) and native
-//! Win32 `IFileOpenDialog` (`FOS_PICKFOLDERS`) folder picker.
+//! Zero-dependency persistent settings (`<data_dir>/settings.cfg`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_proto::VideoCodec;
 
 use crate::m3e_ui::i18n::LanguagePref;
 use crate::m3e_ui::theme::ThemeMode;
+
+static TMP_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Persisted Windows host preferences.
 #[derive(Debug, Clone)]
@@ -17,15 +19,12 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub show_telemetry_hud: bool,
     pub thermal_guard_enabled: bool,
-    pub captures_dir: Option<PathBuf>,
     pub video_width: u16,
     pub video_height: u16,
     pub video_fps: u16,
     pub crop_offset: f32,
     pub video_bitrate_kbps: u32,
     pub video_codec: VideoCodec,
-    /// `None` = record the active stream directly without switching codec (zero-reencode remux).
-    pub recording_codec: Option<VideoCodec>,
     /// When `true` (default), `ScreenMirror` system audio routes straight to PC speakers/headphones
     /// instead of a Virtual Audio Cable, bypassing microphone voice DSP.
     pub screen_audio_to_speakers: bool,
@@ -52,14 +51,12 @@ impl Default for AppSettings {
             close_to_tray: false,
             show_telemetry_hud: true,
             thermal_guard_enabled: true,
-            captures_dir: None,
             video_width: 1280,
             video_height: 720,
             video_fps: 30,
             crop_offset: 0.0,
             video_bitrate_kbps: 0, // 0 = Auto bitrate
             video_codec: VideoCodec::H264,
-            recording_codec: None,
             screen_audio_to_speakers: true,
             vcam_enabled: false,
             vcam_install_prompt_dismissed: false,
@@ -126,11 +123,6 @@ impl AppSettings {
                 "close_to_tray" => s.close_to_tray = val == "1" || val == "true",
                 "show_telemetry_hud" => s.show_telemetry_hud = val == "1" || val == "true",
                 "thermal_guard" => s.thermal_guard_enabled = val != "0" && val != "false",
-                "captures_dir" => {
-                    if !val.is_empty() {
-                        s.captures_dir = Some(PathBuf::from(val));
-                    }
-                }
                 "video_width" => {
                     if let Ok(w) = val.parse::<u16>() {
                         if (320..=3840).contains(&w) {
@@ -170,13 +162,6 @@ impl AppSettings {
                     s.video_codec = match val.to_ascii_lowercase().as_str() {
                         "hevc" | "h265" | "265" => VideoCodec::Hevc,
                         _ => VideoCodec::H264,
-                    };
-                }
-                "recording_codec" => {
-                    s.recording_codec = match val.to_ascii_lowercase().as_str() {
-                        "hevc" | "h265" | "265" => Some(VideoCodec::Hevc),
-                        "h264" | "avc" | "264" => Some(VideoCodec::H264),
-                        _ => None,
                     };
                 }
                 "screen_audio_to_speakers" => {
@@ -230,19 +215,9 @@ impl AppSettings {
             ThemeMode::Dark => "dark",
             ThemeMode::Light => "light",
         };
-        let captures_str = self
-            .captures_dir
-            .as_deref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let codec_str = match self.video_codec {
             VideoCodec::Hevc => "hevc",
             _ => "h264",
-        };
-        let rec_codec_str = match self.recording_codec {
-            Some(VideoCodec::Hevc) => "hevc",
-            Some(VideoCodec::H264) => "h264",
-            None => "auto",
         };
         let listen_port_str = self
             .listen_port
@@ -256,14 +231,12 @@ impl AppSettings {
              close_to_tray={}\n\
              show_telemetry_hud={}\n\
              thermal_guard={}\n\
-             captures_dir={captures_str}\n\
              video_width={}\n\
              video_height={}\n\
              video_fps={}\n\
              crop_offset={:.3}\n\
              video_bitrate_kbps={}\n\
              video_codec={codec_str}\n\
-             recording_codec={rec_codec_str}\n\
              screen_audio_to_speakers={}\n\
              vcam_enabled={}\n\
              vcam_install_prompt_dismissed={}\n\
@@ -300,7 +273,8 @@ impl AppSettings {
             self.audio_endpoint_id.as_deref().unwrap_or(""),
         );
         let path = Self::file_path(data_dir);
-        let tmp_path = path.with_extension("cfg.tmp");
+        let seq = TMP_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = data_dir.join(format!("settings.{}.{}.tmp", std::process::id(), seq));
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -308,81 +282,114 @@ impl AppSettings {
             tracing::warn!(error = %err, path = %tmp_path.display(), "Failed to write temporary settings file");
             return;
         }
-        if let Err(err) = std::fs::rename(&tmp_path, &path) {
-            let _ = std::fs::remove_file(&path);
-            if let Err(err2) = std::fs::rename(&tmp_path, &path) {
-                tracing::warn!(first_err = %err, second_err = %err2, path = %path.display(), "Failed to atomically replace settings file");
-            }
+        if let Err(err) = atomic_replace_file(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::warn!(error = %err, path = %path.display(), "Failed to atomically replace settings file");
         }
     }
 }
 
-/// Opens a native Windows folder picker dialog (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
-/// Must be called on a dedicated worker thread so the UI event loop stays responsive.
 #[cfg(windows)]
-pub fn pick_folder_dialog(initial_dir: Option<&Path>) -> Option<PathBuf> {
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    unsafe {
-        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = hr_init.is_ok();
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
-        let result: Option<PathBuf> = (|| {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let opts = dialog.GetOptions().ok()?;
-            dialog
-                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-                .ok()?;
-
-            if let Some(dir) = initial_dir {
-                if dir.exists() {
-                    let mut wide: Vec<u16> = dir
-                        .to_string_lossy()
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    if let Ok(item) =
-                        SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(PCWSTR(wide.as_mut_ptr()), None)
-                    {
-                        let _ = dialog.SetFolder(&item);
-                    }
+    let mut last_err = None;
+    for attempt in 0..8 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(std::io::Error::other(err.to_string()));
+                if attempt + 1 < 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
-
-            if dialog.Show(None).is_err() {
-                return None;
-            }
-            let item = dialog.GetResult().ok()?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path_str = pwstr.to_string().ok();
-            CoTaskMemFree(Some(pwstr.0.cast()));
-            path_str.map(PathBuf::from)
-        })();
-
-        if need_uninit {
-            CoUninitialize();
         }
-        result
     }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
 }
 
 #[cfg(not(windows))]
-pub fn pick_folder_dialog(_initial_dir: Option<&Path>) -> Option<PathBuf> {
-    None
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_saves_never_lose_or_corrupt_settings_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "gubcam_settings_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut a = AppSettings::default();
+        a.listen_port = Some(48740);
+        a.crop_offset = -0.35;
+        let mut b = AppSettings::default();
+        b.listen_port = Some(48741);
+        b.crop_offset = 0.65;
+
+        for _ in 0..100 {
+            let d1 = dir.clone();
+            let d2 = dir.clone();
+            let s1 = a.clone();
+            let s2 = b.clone();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                s1.save(&d1);
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                s2.save(&d2);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(AppSettings::file_path(&dir).is_file());
+            let loaded = AppSettings::load(&dir);
+            let matches_a =
+                loaded.listen_port == Some(48740) && (loaded.crop_offset - (-0.35)).abs() < 0.01;
+            let matches_b =
+                loaded.listen_port == Some(48741) && (loaded.crop_offset - 0.65).abs() < 0.01;
+            assert!(matches_a || matches_b, "Corrupted settings: {loaded:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn listen_port_roundtrip_and_validation() {

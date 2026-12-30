@@ -572,10 +572,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val protoVer = try {
-            NativeBridge.protocolVersion().also {
-                val dlDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-                NativeBridge.setDownloadDir(dlDir.absolutePath)
-            }
+            NativeBridge.protocolVersion()
         } catch (t: Throwable) {
             uiState = uiState.copy(errorText = currentStrings().errNativeLib(t.message ?: "?"))
             0
@@ -1090,7 +1087,13 @@ class MainActivity : ComponentActivity() {
         selectCameraById(next.cameraId)
     }
 
-    private fun clampFormatForLens(camId: String, reqW: Int, reqH: Int, reqFps: Int): Triple<Int, Int, Int> {
+    private fun clampFormatForLens(
+        camId: String,
+        reqW: Int,
+        reqH: Int,
+        reqFps: Int,
+        useHevc: Boolean = uiState.useHevc,
+    ): Triple<Int, Int, Int> {
         val lens = uiState.cameraCaps?.lenses?.firstOrNull { it.cameraId == camId }
             ?: return Triple(reqW, reqH, reqFps)
         val reqArea = reqW.toLong() * reqH.toLong()
@@ -1099,22 +1102,27 @@ class MainActivity : ComponentActivity() {
                 ?: lens.resolutions
                     .filter { it.first.toLong() * it.second.toLong() <= reqArea }
                     .maxByOrNull { it.first.toLong() * it.second.toLong() }
-                ?: lens.resolutions.maxByOrNull { it.first.toLong() * it.second.toLong() }
+                ?: lens.resolutions.minByOrNull { it.first.toLong() * it.second.toLong() }
         } else {
             null
         }
-        val chosenFps = if (lens.fpsOptions.isNotEmpty()) {
+        val resW = chosenRes?.first ?: reqW
+        val resH = chosenRes?.second ?: reqH
+        var chosenFps = if (lens.fpsOptions.isNotEmpty()) {
             if (lens.fpsOptions.contains(reqFps)) {
                 reqFps
             } else {
                 lens.fpsOptions.filter { it <= reqFps }.maxOrNull()
-                    ?: lens.fpsOptions.maxOrNull()
+                    ?: lens.fpsOptions.minOrNull()
                     ?: reqFps
             }
         } else {
             reqFps
         }
-        return Triple(chosenRes?.first ?: reqW, chosenRes?.second ?: reqH, chosenFps)
+        if (chosenFps >= 50 && !CameraCapabilitiesHelper.encoderSupportsFormat(resW, resH, chosenFps, useHevc)) {
+            chosenFps = lens.fpsOptions.filter { it <= 30 }.maxOrNull() ?: 30
+        }
+        return Triple(resW, resH, chosenFps)
     }
 
     private fun selectCameraById(camId: String) {
@@ -1663,7 +1671,7 @@ class MainActivity : ComponentActivity() {
                 cpuPct = 0,
                 fpsX10 = lastMeasuredFpsX10,
                 bitrateKbps = lastBitrateKbps,
-                droppedFrames = 0,
+                droppedFrames = cameraStreamer?.totalDroppedFrames() ?: 0,
             )
         }
         healthMonitor = monitor
@@ -1762,56 +1770,6 @@ class MainActivity : ComponentActivity() {
         if (remoteClip.isNotEmpty() && remoteClip != lastClipboardText) {
             lastClipboardText = remoteClip
             cm.setPrimaryClip(ClipData.newPlainText("gubcam", remoteClip))
-        }
-
-        val completedFile = try { NativeBridge.pollCompletedFile() } catch (_: Throwable) { "" }
-        if (completedFile.length > 2 && completedFile[1] == ':') {
-            val kind = completedFile[0]
-            val payload = completedFile.substring(2)
-            if (kind == '0') {
-                GubCamLogger.w("MainActivity", "File transfer failed: $payload")
-                uiState = uiState.copy(errorText = "File transfer failed: $payload")
-            } else {
-                val srcFile = File(payload)
-                ioExecutor.execute {
-                    var saveOk = srcFile.exists()
-                    var saveErr: String? = null
-                    if (saveOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        try {
-                            val mime = if (kind == '2' || srcFile.extension.equals("apk", ignoreCase = true)) {
-                                "application/vnd.android.package-archive"
-                            } else {
-                                "application/octet-stream"
-                            }
-                            val values = ContentValues().apply {
-                                put(MediaStore.Downloads.DISPLAY_NAME, srcFile.name)
-                                put(MediaStore.Downloads.MIME_TYPE, mime)
-                            }
-                            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                                ?: throw IllegalStateException("MediaStore insert returned null")
-                            val out = contentResolver.openOutputStream(uri)
-                                ?: throw IllegalStateException("openOutputStream returned null")
-                            out.use { dst ->
-                                srcFile.inputStream().use { inp -> inp.copyTo(dst) }
-                            }
-                            srcFile.delete()
-                        } catch (t: Throwable) {
-                            saveOk = false
-                            saveErr = GubCamLogger.formatThrowable(t)
-                            GubCamLogger.e("MainActivity", "Failed saving received file ${srcFile.name}", t)
-                        }
-                    } else if (!saveOk) {
-                        saveErr = "missing temp file"
-                    }
-                    runOnUiThread {
-                        if (saveOk) {
-                            uiState = uiState.copy(errorText = null, statusText = "Received: ${srcFile.name}")
-                        } else {
-                            uiState = uiState.copy(errorText = "File save failed (${srcFile.name}): ${saveErr ?: "?"}")
-                        }
-                    }
-                }
-            }
         }
     }
 

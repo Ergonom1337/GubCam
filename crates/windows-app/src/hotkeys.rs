@@ -1,4 +1,4 @@
-//! Global Win32 system hotkeys (`Ctrl+Alt+{M, F, C, R, S, T, 1, 2, 3}`) hosted on a
+//! Global Win32 system hotkeys (`Ctrl+Alt+{M, F, C, T, 1, 2, 3}`) hosted on a
 //! lightweight dedicated `HWND_MESSAGE` thread.
 
 use std::ffi::c_void;
@@ -31,8 +31,6 @@ pub enum HotkeyAction {
     ToggleMute,
     ToggleFreezePrivacy,
     ToggleCleanFeed,
-    ToggleRecording,
-    TakeScreenshot,
     ToggleTorch,
     ModeCamera,
     ModeAudio,
@@ -48,8 +46,6 @@ const HOTKEY_BINDINGS: &[(i32, u32, HotkeyAction, &str)] = &[
         "Ctrl+Alt+F",
     ),
     (3, b'C' as u32, HotkeyAction::ToggleCleanFeed, "Ctrl+Alt+C"),
-    (4, b'R' as u32, HotkeyAction::ToggleRecording, "Ctrl+Alt+R"),
-    (5, b'S' as u32, HotkeyAction::TakeScreenshot, "Ctrl+Alt+S"),
     (6, b'T' as u32, HotkeyAction::ToggleTorch, "Ctrl+Alt+T"),
     (7, b'1' as u32, HotkeyAction::ModeCamera, "Ctrl+Alt+1"),
     (8, b'2' as u32, HotkeyAction::ModeAudio, "Ctrl+Alt+2"),
@@ -67,7 +63,7 @@ pub struct GlobalHotkeys {
 }
 
 impl GlobalHotkeys {
-    /// Spawns the `HWND_MESSAGE` thread and registers `Ctrl+Alt+{M,F,C,R,S,T,1,2,3}`.
+    /// Spawns the `HWND_MESSAGE` thread and registers `Ctrl+Alt+{M,F,C,T,1,2,3}`.
     pub fn start(proxy: EventLoopProxy<AppEvent>) -> Result<Self, String> {
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let hwnd_raw_worker = hwnd_raw.clone();

@@ -155,7 +155,7 @@ Section "$(SEC_CORE_TITLE)" SecCore
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 adb_copy_ready
-      nsExec::ExecToLog 'taskkill.exe /F /IM adb.exe'
+      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq \"$INSTDIR\adb.exe\" } | Stop-Process -Force -ErrorAction SilentlyContinue"'
       Pop $R0
       Sleep 400
       Delete "$INSTDIR\adb.exe"
@@ -318,7 +318,7 @@ Section "Uninstall"
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
-      nsExec::ExecToLog 'taskkill.exe /F /IM adb.exe'
+      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq \"$INSTDIR\adb.exe\" } | Stop-Process -Force -ErrorAction SilentlyContinue"'
       Pop $R0
       Sleep 400
       Delete "$INSTDIR\adb.exe"

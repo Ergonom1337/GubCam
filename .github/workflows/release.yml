@@ -270,7 +270,7 @@ jobs:
       - name: Run Rust unit tests
         shell: pwsh
         run: |
-          cargo test -p core-proto -p core-audio -p windows-vcam -p windows-app
+          cargo test -p core-proto -p core-audio -p android-core -p windows-vcam -p windows-app
 
       - name: Build windows-vcam (static CRT) & windows-app
         shell: pwsh

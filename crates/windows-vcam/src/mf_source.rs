@@ -1756,6 +1756,22 @@ impl IKsControl_Impl for VCamMediaStream_Impl {
 // Pacer loop & 2D NV12 IMFSample emitter
 // ============================================================================
 
+// MF time has a signed, environment-dependent origin. No previous sample is
+// different from a previous sample at -1, especially on a negative clock.
+fn next_sample_time(previous: Option<i64>, now: i64) -> i64 {
+    previous.map_or(now, |last| now.max(last.saturating_add(1)))
+}
+
+#[test]
+fn first_pts_uses_signed_clock_and_later_pts_are_monotonic() {
+    for now in [-195_217_537_979, -1, 0, 123] {
+        assert_eq!(next_sample_time(None, now), now);
+        assert_eq!(next_sample_time(Some(now), now), now + 1);
+        assert_eq!(next_sample_time(Some(now), now - 50), now + 1);
+        assert_eq!(next_sample_time(Some(now), now + 123), now + 123);
+    }
+}
+
 fn pacer_loop(
     generation: u64,
     shared_state: Arc<(Mutex<StreamInnerState>, Condvar)>,
@@ -1765,7 +1781,7 @@ fn pacer_loop(
 ) {
     let timer = WaitableTimer::create_high_res();
     let mut next_deadline: Option<Instant> = None;
-    let mut last_sample_time_100ns: i64 = -1;
+    let mut last_sample_time_100ns = None;
     let mut emitted_first = false;
 
     loop {
@@ -1862,12 +1878,8 @@ fn pacer_loop(
         };
 
         let now_100ns = unsafe { MFGetSystemTime() };
-        let sample_time_100ns = if now_100ns <= last_sample_time_100ns {
-            last_sample_time_100ns + 1
-        } else {
-            now_100ns
-        };
-        last_sample_time_100ns = sample_time_100ns;
+        let sample_time_100ns = next_sample_time(last_sample_time_100ns, now_100ns);
+        last_sample_time_100ns = Some(sample_time_100ns);
 
         let emit_res = emit_nv12_sample(
             &consumer,

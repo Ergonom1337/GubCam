@@ -329,7 +329,27 @@ class CameraVideoStreamer(
             } else {
                 bitrateBps.coerceAtLeast(500_000)
             }
-            val started = createAndStartVideoEncoder(width, height, fps, effectiveBps, useHevc)
+            val started = try {
+                createAndStartVideoEncoder(width, height, fps, effectiveBps, useHevc)
+            } catch (primaryErr: Throwable) {
+                if (fps > 30) {
+                    GubCamLogger.w(
+                        TAG,
+                        "Encoder failed at ${width}x${height}@${fps}; falling back to 30 FPS: ${primaryErr.message}",
+                    )
+                    fps = 30
+                    activeFpsRange = activeCharacteristics?.let { selectFpsRange(it, 30) }
+                    val fallbackBps = if (requestedBitrateKbps <= 0) {
+                        computeAutoBitrateBps(width, height, 30)
+                    } else {
+                        effectiveBps
+                    }
+                    bitrateBps = fallbackBps
+                    createAndStartVideoEncoder(width, height, 30, fallbackBps, useHevc)
+                } else {
+                    throw primaryErr
+                }
+            }
             // Re-check running state after encoder creation so stop() racing with start() never leaks MediaCodec.
             if (!running.get()) {
                 try { started.codec.stop() } catch (_: Throwable) {}

@@ -146,6 +146,53 @@ struct AudioEncoderState {
 const MAX_SCRCPY_EVENT_QUEUE: usize = 256;
 const MAX_CAMERA_CMD_QUEUE: usize = 64;
 
+fn is_touch_move_event(msg_type: u16, payload: &[u8]) -> bool {
+    msg_type == core_proto::MSG_TOUCH_POINTER
+        && payload.first().copied() == Some(core_proto::TouchAction::Move as u8)
+}
+
+fn is_touch_end_event(msg_type: u16, payload: &[u8]) -> bool {
+    msg_type == core_proto::MSG_TOUCH_POINTER
+        && matches!(payload.first().copied(), Some(1 | 3)) // Up or Cancel
+}
+
+/// Enqueues a scrcpy input event into the bounded Android-side queue while:
+/// 1) coalescing consecutive `TouchAction::Move` updates for the same pointer;
+/// 2) evicting stale `Move`/`Scroll` events (or non-Up/non-Cancel events) first on overflow so
+///    `TouchAction::Up` / `Cancel` is never silently dropped under burst load.
+fn enqueue_scrcpy_event(
+    q: &mut VecDeque<(u16, Vec<u8>)>,
+    msg_type: u16,
+    payload: Vec<u8>,
+    max_len: usize,
+) {
+    if max_len == 0 {
+        return;
+    }
+    if is_touch_move_event(msg_type, &payload) {
+        if let Some((last_mt, last_payload)) = q.back_mut() {
+            if is_touch_move_event(*last_mt, last_payload)
+                && payload.get(4..12) == last_payload.get(4..12)
+            {
+                *last_payload = payload;
+                return;
+            }
+        }
+    }
+    while q.len() >= max_len {
+        if let Some(idx) = q.iter().position(|(mt, p)| {
+            is_touch_move_event(*mt, p) || *mt == core_proto::MSG_SCROLL
+        }) {
+            q.remove(idx);
+        } else if let Some(idx) = q.iter().position(|(mt, p)| !is_touch_end_event(*mt, p)) {
+            q.remove(idx);
+        } else {
+            q.pop_front();
+        }
+    }
+    q.push_back((msg_type, payload));
+}
+
 fn monotonic_now_us() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
@@ -1568,10 +1615,12 @@ fn install_stream_shared(
                             }
                             if !handled_via_cam_q {
                                 if let Ok(mut q) = bg.pending_scrcpy_events.lock() {
-                                    if q.len() >= MAX_SCRCPY_EVENT_QUEUE {
-                                        q.pop_front();
-                                    }
-                                    q.push_back((msg_type, frame.payload.to_vec()));
+                                    enqueue_scrcpy_event(
+                                        &mut q,
+                                        msg_type,
+                                        frame.payload.to_vec(),
+                                        MAX_SCRCPY_EVENT_QUEUE,
+                                    );
                                 }
                             }
                         }
@@ -2637,5 +2686,66 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         session.disconnect();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn scrcpy_queue_overflow_preserves_touch_up_and_coalesces_moves() {
+        let mut q: VecDeque<(u16, Vec<u8>)> = VecDeque::new();
+        let up = core_proto::TouchPointerEvent {
+            action: core_proto::TouchAction::Up,
+            buttons: 0,
+            pressure_q16: 0,
+            pointer_id: -1,
+            norm_x: 0.5,
+            norm_y: 0.5,
+            display_id: 0,
+        };
+        enqueue_scrcpy_event(
+            &mut q,
+            core_proto::MSG_TOUCH_POINTER,
+            up.encode().to_vec(),
+            MAX_SCRCPY_EVENT_QUEUE,
+        );
+        for i in 0..300u32 {
+            let key = core_proto::KeyCodeEvent {
+                action: core_proto::KeyAction::Down,
+                flags: 0,
+                repeat: 0,
+                android_keycode: 22,
+                meta_state: i % 2,
+            };
+            enqueue_scrcpy_event(
+                &mut q,
+                core_proto::MSG_KEY_CODE,
+                key.encode().to_vec(),
+                MAX_SCRCPY_EVENT_QUEUE,
+            );
+        }
+        assert_eq!(q.len(), MAX_SCRCPY_EVENT_QUEUE);
+        assert!(
+            q.iter().any(|(mt, p)| is_touch_end_event(*mt, p)),
+            "TouchAction::Up must survive burst key overflow"
+        );
+
+        // Consecutive Move events for the same pointer coalesce to the latest coordinate.
+        let mut mq: VecDeque<(u16, Vec<u8>)> = VecDeque::new();
+        for step in 0..20 {
+            let mv = core_proto::TouchPointerEvent {
+                action: core_proto::TouchAction::Move,
+                buttons: 1,
+                pressure_q16: 65535,
+                pointer_id: -1,
+                norm_x: 0.1 + step as f32 * 0.01,
+                norm_y: 0.5,
+                display_id: 0,
+            };
+            enqueue_scrcpy_event(
+                &mut mq,
+                core_proto::MSG_TOUCH_POINTER,
+                mv.encode().to_vec(),
+                8,
+            );
+        }
+        assert_eq!(mq.len(), 1);
     }
 }

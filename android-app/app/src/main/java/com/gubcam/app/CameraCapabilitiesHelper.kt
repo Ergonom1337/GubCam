@@ -486,35 +486,67 @@ object CameraCapabilitiesHelper {
         } ?: (safeW to safeH)
     }
 
-    private var cachedAvcCaps: android.media.MediaCodecInfo.VideoCapabilities? = null
-    private var cachedHevcCaps: android.media.MediaCodecInfo.VideoCapabilities? = null
+    private var cachedAvcCapsList: List<android.media.MediaCodecInfo.VideoCapabilities> = emptyList()
+    private var cachedHevcCapsList: List<android.media.MediaCodecInfo.VideoCapabilities> = emptyList()
     private var encoderCapsProbed: Boolean = false
 
     fun encoderSupportsFormat(w: Int, h: Int, fps: Int, useHevc: Boolean): Boolean {
         if (fps <= 30) return true
         if (!encoderCapsProbed) {
-            cachedAvcCaps = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_AVC)
-            cachedHevcCaps = findEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            cachedAvcCapsList = findAllEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_AVC)
+            cachedHevcCapsList = findAllEncoderCapabilities(MediaFormat.MIMETYPE_VIDEO_HEVC)
             encoderCapsProbed = true
         }
-        val caps = if (useHevc) (cachedHevcCaps ?: cachedAvcCaps) else cachedAvcCaps
-        caps ?: return true
+        val capsList = if (useHevc) {
+            cachedHevcCapsList.ifEmpty { cachedAvcCapsList }
+        } else {
+            cachedAvcCapsList
+        }
+        if (capsList.isEmpty()) return true
+        // Use a small tolerance (55.2 fps for 60 fps) so OEM media_codecs.xml tables listing
+        // 58-59.94 fps never falsely reject genuine 60 fps hardware encoders.
+        val reqRate = (fps * 0.92).coerceAtLeast(30.0)
+        return capsList.any { caps ->
+            try {
+                caps.areSizeAndRateSupported(w, h, reqRate)
+            } catch (_: Throwable) {
+                true
+            }
+        }
+    }
+
+    private fun isHardwareEncoder(ci: android.media.MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return ci.isHardwareAccelerated && !ci.isSoftwareOnly
+        }
+        val lower = ci.name.lowercase(java.util.Locale.US)
+        return !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.")
+    }
+
+    private fun findAllEncoderCapabilities(mime: String): List<android.media.MediaCodecInfo.VideoCapabilities> {
         return try {
-            caps.areSizeAndRateSupported(w, h, fps.toDouble())
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val matching = list.codecInfos.filter { ci ->
+                ci.isEncoder && ci.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }
+            val preferred = matching.filter { isHardwareEncoder(it) }.ifEmpty { matching }
+            preferred.mapNotNull { ci ->
+                try {
+                    ci.getCapabilitiesForType(mime).videoCapabilities
+                } catch (_: Throwable) {
+                    null
+                }
+            }
         } catch (_: Throwable) {
-            true
+            emptyList()
         }
     }
 
     private fun findEncoderCapabilities(mime: String): android.media.MediaCodecInfo.VideoCapabilities? {
-        return try {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            val info = list.codecInfos.firstOrNull { ci ->
-                ci.isEncoder && ci.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-            } ?: return null
-            info.getCapabilitiesForType(mime).videoCapabilities
-        } catch (_: Throwable) {
-            null
+        return findAllEncoderCapabilities(mime).maxByOrNull { caps ->
+            val maxW = caps.supportedWidths.upper.toLong()
+            val maxH = caps.supportedHeights.upper.toLong()
+            maxW * maxH
         }
     }
 }

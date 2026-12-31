@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,7 +41,8 @@ class GubCamAccessibilityService : AccessibilityService() {
         private const val META_SHIFT_ON = 0x01
         private const val META_CTRL_ON = 0x1000
         private const val LIVE_SEGMENT_MS = 20L
-        private const val LIVE_KEEPALIVE_DELAY_MS = 220L
+        private const val LIVE_KEEPALIVE_DELAY_MS = 120L
+        private const val MAX_LIVE_KEEPALIVE_TICKS = 250 // ~30s safety cap against stuck holds
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -66,15 +68,43 @@ class GubCamAccessibilityService : AccessibilityService() {
 
     private var lastScrollGestureAtMs: Long = 0L
     private var lastInjectedText: String = ""
+    private var keepAliveTicks: Int = 0
 
     private val keepAliveRunnable = Runnable {
         if (pointerDown && !pendingUp && !strokeInFlight && liveStroke != null) {
-            dispatchLiveContinuation(
-                toX = strokeEndX,
-                toY = strokeEndY,
-                durationMs = 16L,
-                willContinue = true,
-            )
+            if (keepAliveTicks >= MAX_LIVE_KEEPALIVE_TICKS) {
+                dispatchLiveContinuation(
+                    toX = strokeEndX,
+                    toY = strokeEndY,
+                    durationMs = 12L,
+                    willContinue = false,
+                )
+            } else {
+                keepAliveTicks++
+                dispatchLiveContinuation(
+                    toX = strokeEndX,
+                    toY = strokeEndY,
+                    durationMs = 16L,
+                    willContinue = true,
+                )
+            }
+        }
+    }
+
+    /** Safely ends any active continued touch gesture (e.g., on disconnect or stream stop). */
+    fun cancelActiveTouch() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(keepAliveRunnable)
+            if (edgeHoldMode) {
+                resetLiveStrokeState()
+            } else if (liveStroke != null) {
+                pendingUp = true
+                if (!strokeInFlight) {
+                    dispatchLiveContinuation(strokeEndX, strokeEndY, 12L, willContinue = false)
+                }
+            } else {
+                resetLiveStrokeState()
+            }
         }
     }
 
@@ -130,6 +160,7 @@ class GubCamAccessibilityService : AccessibilityService() {
         pointerDown = false
         pendingUp = false
         hasPendingMove = false
+        keepAliveTicks = 0
         edgeHoldMode = false
         gesturePoints.clear()
     }
@@ -137,6 +168,7 @@ class GubCamAccessibilityService : AccessibilityService() {
     private fun startLiveStroke(x: Float, y: Float) {
         mainHandler.removeCallbacks(keepAliveRunnable)
         liveStrokeGen++
+        keepAliveTicks = 0
         val gen = liveStrokeGen
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 16L, true)
@@ -271,7 +303,10 @@ class GubCamAccessibilityService : AccessibilityService() {
                 downNormX = nx
                 downNormY = ny
                 lastDownTimeMs = System.currentTimeMillis()
-                val isSystemEdge = ny >= 0.93f || ny <= 0.04f || nx <= 0.04f || nx >= 0.96f
+                // Only intercept the very outermost system gesture strips so bottom buttons
+                // (e.g. Telegram voice/video record button at ny ~0.93-0.96) work with real-time
+                // press-and-hold via continueStroke().
+                val isSystemEdge = ny >= 0.975f || ny <= 0.03f || nx <= 0.025f || nx >= 0.975f
                 if (isSystemEdge) {
                     edgeHoldMode = true
                     pointerDown = true
@@ -294,6 +329,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                 latestX = x
                 latestY = y
                 hasPendingMove = true
+                keepAliveTicks = 0
                 if (!strokeInFlight && liveStroke != null) {
                     pumpLiveStroke()
                 }
@@ -311,7 +347,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                     val dy = ny - downNormY
 
                     // System navigation edge gestures (Android blocks dispatchGesture on nav edges).
-                    if (downNormY >= 0.93f && dy <= -0.07f) {
+                    if (downNormY >= 0.975f && dy <= -0.07f) {
                         val globalAction = if (dy <= -0.25f && elapsed < 190L) {
                             GLOBAL_ACTION_HOME
                         } else {
@@ -320,11 +356,11 @@ class GubCamAccessibilityService : AccessibilityService() {
                         performGlobalAction(globalAction)
                         return
                     }
-                    if ((downNormX <= 0.04f && dx >= 0.08f) || (downNormX >= 0.96f && dx <= -0.08f)) {
+                    if ((downNormX <= 0.025f && dx >= 0.08f) || (downNormX >= 0.975f && dx <= -0.08f)) {
                         performGlobalAction(GLOBAL_ACTION_BACK)
                         return
                     }
-                    if (downNormY <= 0.04f && dy >= 0.08f) {
+                    if (downNormY <= 0.03f && dy >= 0.08f) {
                         performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
                         return
                     }
@@ -339,7 +375,8 @@ class GubCamAccessibilityService : AccessibilityService() {
                             moveTo(x, y)
                             lineTo(x + 0.5f, y + 0.5f)
                         }
-                        dispatchSafe(tapPath, 30L)
+                        val holdDur = if (elapsed >= 350L) elapsed.coerceIn(450L, 1500L) else 30L
+                        dispatchSafe(tapPath, holdDur)
                         return
                     }
                     val duration = (elapsed / 2L).coerceIn(70L, 220L)
@@ -445,32 +482,27 @@ class GubCamAccessibilityService : AccessibilityService() {
             return txt
         }
 
-        val trimmed = txt.trim()
-        val hintCandidates = ArrayList<String>(6)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            node.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-            node.parent?.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            node.tooltipText?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-        }
-        node.labeledBy?.text?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-        for (i in 0 until node.childCount) {
-            node.getChild(i)?.text?.toString()?.takeIf { it.isNotBlank() }?.let { hintCandidates.add(it.trim()) }
-        }
-        if (hintCandidates.any { it == trimmed }) {
-            return ""
-        }
-
-        // Custom EditTexts (Telegram, Chrome, Compose, Search bars) often expose placeholder text
-        // via node.text while keeping selection unset (-1, -1). Do NOT wipe real text when cursor
-        // is explicitly placed at position 0 (0, 0).
-        if (node.textSelectionStart < 0 && node.textSelectionEnd < 0) {
-            return ""
+        // On API 26+ (minSdk = 26), standard EditText sets isShowingHintText = true above.
+        // For custom fields that mirror hintText into node.text without setting isShowingHintText,
+        // only treat it as placeholder when selection is unset (-1, -1) AND text equals hintText.
+        // Never wipe real text when a cursor/selection is present or when hintText doesn't match.
+        if (node.textSelectionStart < 0 && node.textSelectionEnd < 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val hint = node.hintText?.toString()?.trim()
+            if (!hint.isNullOrEmpty() && txt.trim() == hint) {
+                return ""
+            }
         }
 
         return txt
+    }
+
+    private fun snapToCodePointBoundary(text: String, pos: Int): Int {
+        val clamped = pos.coerceIn(0, text.length)
+        return if (clamped in 1 until text.length && Character.isLowSurrogate(text[clamped])) {
+            clamped - 1
+        } else {
+            clamped
+        }
     }
 
     private fun setNodeSelection(node: AccessibilityNodeInfo, start: Int, end: Int = start) {
@@ -482,7 +514,7 @@ class GubCamAccessibilityService : AccessibilityService() {
     }
 
     private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, value: String, cursorPos: Int = value.length) {
-        val clampedCursor = cursorPos.coerceIn(0, value.length)
+        val clampedCursor = snapToCodePointBoundary(value, cursorPos)
         val args = Bundle().apply {
             putCharSequence(
                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
@@ -499,8 +531,8 @@ class GubCamAccessibilityService : AccessibilityService() {
         val selStart = focused.textSelectionStart
         val selEnd = focused.textSelectionEnd
         if (!focused.isPassword && existing.isNotEmpty() && selStart in 0..existing.length && selEnd in 0..existing.length) {
-            val start = minOf(selStart, selEnd)
-            val end = maxOf(selStart, selEnd)
+            val start = snapToCodePointBoundary(existing, minOf(selStart, selEnd))
+            val end = snapToCodePointBoundary(existing, maxOf(selStart, selEnd))
             val updated = existing.substring(0, start) + text + existing.substring(end)
             setNodeTextAndCursor(focused, updated, start + text.length)
         } else {
@@ -508,44 +540,78 @@ class GubCamAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun findClickableSendButton(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        root ?: return null
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var visited = 0
-        while (queue.isNotEmpty() && visited < 160) {
-            val node = queue.removeFirst()
-            visited++
-            if (node.isClickable && node.isEnabled && node.isVisibleToUser && !node.isEditable) {
-                val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
-                val txt = node.text?.toString()?.trim()?.lowercase() ?: ""
-                if (desc == "send" || desc == "отправить" || desc == "send message" ||
-                    desc == "отправить сообщение" ||
-                    txt == "send" || txt == "отправить"
-                ) {
-                    return node
+    /**
+     * Finds a clickable Send button tightly associated with the focused input (within at most 3
+     * ancestor containers and spatially aligned in the same composer band) so Enter never clicks
+     * an unrelated Send button in another part of the screen.
+     */
+    private fun findAssociatedSendButton(focused: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val focusRect = Rect()
+        focused.getBoundsInScreen(focusRect)
+        val hasBounds = !focusRect.isEmpty
+        val bandSlack = if (hasBounds) focusRect.height().coerceAtLeast(120) else 0
+
+        var ancestor: AccessibilityNodeInfo? = focused.parent
+        var depth = 0
+        while (ancestor != null && depth < 3) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(ancestor)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 40) {
+                val node = queue.removeFirst()
+                visited++
+                if (node == focused) continue
+                if (node.isClickable && node.isEnabled && node.isVisibleToUser && !node.isEditable) {
+                    val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                    val txt = node.text?.toString()?.trim()?.lowercase() ?: ""
+                    val isSendLabel = desc == "send" || desc == "отправить" ||
+                        desc == "send message" || desc == "отправить сообщение" ||
+                        txt == "send" || txt == "отправить"
+                    if (isSendLabel) {
+                        if (!hasBounds) return node
+                        val btnRect = Rect()
+                        node.getBoundsInScreen(btnRect)
+                        val verticallyAligned = !btnRect.isEmpty &&
+                            btnRect.bottom >= focusRect.top - bandSlack &&
+                            btnRect.top <= focusRect.bottom + bandSlack
+                        if (verticallyAligned) return node
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it) }
                 }
             }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
+            ancestor = ancestor.parent
+            depth++
         }
         return null
     }
 
+    private fun advanceCodePoints(text: String, lineStart: Int, lineEnd: Int, codePoints: Int): Int {
+        var idx = snapToCodePointBoundary(text, lineStart)
+        val safeEnd = snapToCodePointBoundary(text, lineEnd)
+        var remaining = codePoints
+        while (remaining > 0 && idx < safeEnd) {
+            val cp = Character.codePointAt(text, idx)
+            idx = (idx + Character.charCount(cp)).coerceAtMost(safeEnd)
+            remaining--
+        }
+        return snapToCodePointBoundary(text, idx)
+    }
+
     private fun moveCursorVertical(text: String, pos: Int, moveUp: Boolean): Int {
-        val safePos = pos.coerceIn(0, text.length)
+        val safePos = snapToCodePointBoundary(text, pos)
         val curLineStart = text.lastIndexOf('\n', (safePos - 1).coerceAtLeast(0)).let {
             if (safePos == 0 || it < 0) 0 else it + 1
         }
-        val col = safePos - curLineStart
+        val colCodePoints = text.codePointCount(curLineStart, safePos)
         if (moveUp) {
             if (curLineStart == 0) return 0
             val prevLineEnd = curLineStart - 1
             val prevLineStart = text.lastIndexOf('\n', (prevLineEnd - 1).coerceAtLeast(0)).let {
                 if (prevLineEnd == 0 || it < 0) 0 else it + 1
             }
-            return (prevLineStart + col).coerceAtMost(prevLineEnd)
+            return advanceCodePoints(text, prevLineStart, prevLineEnd, colCodePoints)
         } else {
             val curLineEnd = text.indexOf('\n', safePos)
             if (curLineEnd < 0) return text.length
@@ -553,7 +619,7 @@ class GubCamAccessibilityService : AccessibilityService() {
             val nextLineEnd = text.indexOf('\n', nextLineStart).let {
                 if (it < 0) text.length else it
             }
-            return (nextLineStart + col).coerceAtMost(nextLineEnd)
+            return advanceCodePoints(text, nextLineStart, nextLineEnd, colCodePoints)
         }
     }
 
@@ -562,8 +628,8 @@ class GubCamAccessibilityService : AccessibilityService() {
         if (cur.isEmpty()) return
         val rawStart = focused.textSelectionStart
         val rawEnd = focused.textSelectionEnd
-        val selStart = if (rawStart in 0..cur.length) rawStart else cur.length
-        val selEnd = if (rawEnd in 0..cur.length) rawEnd else selStart
+        val selStart = snapToCodePointBoundary(cur, if (rawStart in 0..cur.length) rawStart else cur.length)
+        val selEnd = snapToCodePointBoundary(cur, if (rawEnd in 0..cur.length) rawEnd else selStart)
         val hasSelection = selStart != selEnd
 
         val target = when (keyCode) {
@@ -572,7 +638,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                     minOf(selStart, selEnd)
                 } else if (selEnd > 0) {
                     val cp = Character.codePointBefore(cur, selEnd)
-                    (selEnd - Character.charCount(cp)).coerceAtLeast(0)
+                    snapToCodePointBoundary(cur, selEnd - Character.charCount(cp))
                 } else {
                     0
                 }
@@ -582,7 +648,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                     maxOf(selStart, selEnd)
                 } else if (selEnd < cur.length) {
                     val cp = Character.codePointAt(cur, selEnd)
-                    (selEnd + Character.charCount(cp)).coerceAtMost(cur.length)
+                    snapToCodePointBoundary(cur, selEnd + Character.charCount(cp))
                 } else {
                     cur.length
                 }
@@ -599,11 +665,12 @@ class GubCamAccessibilityService : AccessibilityService() {
             }
             else -> return
         }
+        val safeTarget = snapToCodePointBoundary(cur, target)
 
         if (shift) {
-            setNodeSelection(focused, selStart, target)
+            setNodeSelection(focused, selStart, safeTarget)
         } else {
-            setNodeSelection(focused, target, target)
+            setNodeSelection(focused, safeTarget, safeTarget)
         }
     }
 
@@ -655,11 +722,10 @@ class GubCamAccessibilityService : AccessibilityService() {
                 if (shift) {
                     // Shift+Enter: always insert a newline at the cursor.
                     insertTextAtCursor(focused, "\n")
-                } else {
-                    // Enter: in chat apps (Telegram/WhatsApp/Discord), click the dedicated Send
-                    // button first because multiline inputs often swallow ACTION_IME_ENTER without
-                    // sending; otherwise submit via IME Enter (Search/Go/Done), else insert newline.
-                    val sendBtn = findClickableSendButton(rootInActiveWindow)
+                } else if (focused.isMultiLine) {
+                    // Multiline chat box (Telegram/WhatsApp/Discord): prefer a Send button in
+                    // the same composer container, then IME Enter, else newline.
+                    val sendBtn = findAssociatedSendButton(focused)
                     if (sendBtn != null && sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         lastInjectedText = ""
                         return
@@ -670,6 +736,24 @@ class GubCamAccessibilityService : AccessibilityService() {
                         false
                     }
                     if (imeSent) {
+                        lastInjectedText = ""
+                        return
+                    }
+                    insertTextAtCursor(focused, "\n")
+                } else {
+                    // Single-line field (Search/URL/Login): always submit via IME Enter first
+                    // so Enter never clicks a Send button belonging to another form.
+                    val imeSent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    } else {
+                        false
+                    }
+                    if (imeSent) {
+                        lastInjectedText = ""
+                        return
+                    }
+                    val sendBtn = findAssociatedSendButton(focused)
+                    if (sendBtn != null && sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         lastInjectedText = ""
                         return
                     }

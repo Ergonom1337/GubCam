@@ -15,7 +15,7 @@
   - исправлены пропорции превью фронтальной камеры, кратковременный переворот картинки при смене модуля и защита от перегрева.
 - **Трансляция экрана, ввод и буфер обмена:**
   - улучшена плавность и стабильность зеркалирования экрана по Wi-Fi (фиксированная цель 60 FPS, оптимизированная передача системного звука);
-  - переработан ввод касаний по Wi-Fi: скроллинг и перетаскивание теперь плавно следуют за курсором в реальном времени вместо ожидания отпускания кнопки мыши;
+  - переработан ввод касаний по Wi-Fi: скроллинг, перетаскивание и долгое удержание (long-press) теперь работают в реальном времени вместо ожидания отпускания кнопки мыши;
   - расширена поддержка клавиатуры по Wi-Fi: отправка по `Enter`, перенос строки по `Shift+Enter`, выделение всего по `Ctrl+A`, стрелки навигации, `Home/End` и `Delete` (включая работу при русской раскладке);
   - добавлена передача буфера обмена с ПК на телефон и вставка по `Ctrl+V` как по USB (включая Android 16), так и по Wi-Fi;
   - исправлены лишний поворот превью при вращении экрана по Wi-Fi и мигание экрана ожидания при запуске по USB.
@@ -41,7 +41,7 @@ Major smoothness, multi-camera, remote-control, UI, and stability update for Win
   - fixed front-camera preview proportions, brief orientation glitches during lens switches, and thermal protection behavior.
 - **Screen Mirroring, Input & Clipboard:**
   - improved Wi-Fi screen mirroring smoothness and audio efficiency (fixed 60 FPS target and optimized system audio streaming);
-  - rewrote Wi-Fi touch input to real-time continuous gestures so dragging and scrolling smoothly follow the cursor live instead of waiting for mouse release;
+  - rewrote Wi-Fi touch input to real-time continuous gestures so dragging, scrolling, and press-and-hold (long-press) work live instead of waiting for mouse release;
   - expanded Wi-Fi keyboard support with `Enter` to send/submit, `Shift+Enter` for newline, `Ctrl+A` select-all, arrow navigation, `Home/End`, and `Delete` (layout-independent across EN/RU keyboards);
   - added automatic PC-to-phone clipboard sync and `Ctrl+V` paste over both USB (including Android 16) and Wi-Fi;
   - fixed unexpected preview rotation glitches over Wi-Fi and waiting-screen flicker when starting over USB.

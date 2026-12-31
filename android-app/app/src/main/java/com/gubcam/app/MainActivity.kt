@@ -440,6 +440,7 @@ class MainActivity : ComponentActivity() {
                 drainCameraCommands()
                 drainScrcpyAndClipboard()
             } else {
+                GubCamAccessibilityService.instance?.cancelActiveTouch()
                 capsSentForConn = false
                 if (uiState.transport == TransportMode.USB_ADB) {
                     if (uiState.operatingMode == StreamOperatingMode.CAMERA_AUDIO &&
@@ -1164,26 +1165,33 @@ class MainActivity : ComponentActivity() {
         if (fpsChanged) {
             preferredVideoFps = fps
         }
+        val (clampedW, clampedH, clampedFps) = clampFormatForLens(
+            uiState.activeCameraId,
+            w,
+            h,
+            fps,
+            hevc,
+        )
         uiState = uiState.copy(
-            videoWidth = w,
-            videoHeight = h,
-            videoFps = fps,
+            videoWidth = clampedW,
+            videoHeight = clampedH,
+            videoFps = clampedFps,
             videoBitrateKbps = brKbps,
             useHevc = hevc,
             previewBufWidth = 0,
             previewBufHeight = 0,
         )
         prefs.edit()
-            .putInt("videoWidth", w)
-            .putInt("videoHeight", h)
-            .putInt("videoFps", fps)
+            .putInt("videoWidth", clampedW)
+            .putInt("videoHeight", clampedH)
+            .putInt("videoFps", clampedFps)
             .putInt("prefVideoWidth", preferredVideoWidth)
             .putInt("prefVideoHeight", preferredVideoHeight)
             .putInt("prefVideoFps", preferredVideoFps)
             .putInt("videoBitrateKbps", brKbps)
             .putBoolean("useHevc", hevc)
             .apply()
-        cameraStreamer?.reconfigureFormat(w, h, fps, brKbps, hevc)
+        cameraStreamer?.reconfigureFormat(clampedW, clampedH, clampedFps, brKbps, hevc)
         if (uiState.operatingMode == StreamOperatingMode.SCREEN_MIRROR) {
             screenStreamer?.setUseHevc(hevc)
         }
@@ -1786,6 +1794,7 @@ class MainActivity : ComponentActivity() {
         capsSentForConn = false
         stopControlPoll()
         stopHealthMonitor()
+        GubCamAccessibilityService.instance?.cancelActiveTouch()
         lanDiscovery?.start()
         GubCamScreenService.onForegroundReady = null
         // Disconnect socket FIRST so any blocked native TX threads abort immediately

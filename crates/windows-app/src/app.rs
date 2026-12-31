@@ -1374,31 +1374,64 @@ impl GubCamApp {
         if text.is_empty() {
             return false;
         }
+        if text.len() > core_proto::MAX_CLIPBOARD_BYTES {
+            self.scrcpy_last_event = format!(
+                "Clipboard too large ({} B > {} B)",
+                text.len(),
+                core_proto::MAX_CLIPBOARD_BYTES
+            );
+            return false;
+        }
         let h = clipboard_text_hash(&text);
         if !auto_paste && h == self.last_clipboard_hash {
             return false;
         }
-        self.last_clipboard_hash = h;
         let seq = self.clipboard_seq;
-        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
         let is_usb_scrcpy = self.transport_label.contains("scrcpy");
-        let _ = self.net_tx.try_send(NetCommand::SendClipboard(ClipboardSet {
-            sequence_id: seq,
-            origin: ClipboardOrigin::Pc,
-            auto_paste: auto_paste && is_usb_scrcpy,
-            text: text.clone(),
-        }));
+        let clip_sent = self
+            .net_tx
+            .try_send(NetCommand::SendClipboard(ClipboardSet {
+                sequence_id: seq,
+                origin: ClipboardOrigin::Pc,
+                auto_paste: auto_paste && is_usb_scrcpy,
+                text: text.clone(),
+            }))
+            .is_ok();
+        if !clip_sent {
+            self.scrcpy_last_event = "Clipboard queue full (retry)".to_string();
+            return false;
+        }
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        self.last_clipboard_hash = h;
+
         if auto_paste && !is_usb_scrcpy {
             // Wi-Fi Screen Mirror: inject text directly into the focused input node
-            // via AccessibilityService in addition to updating Android's clipboard.
-            let _ = self
-                .net_tx
-                .try_send(NetCommand::SendScrcpyText(TextInjectEvent { text }));
+            // (up to u16::MAX UTF-8 bytes), or fall back to KEYCODE_PASTE (279) for
+            // larger clipboard payloads (up to MAX_CLIPBOARD_BYTES = 256 KiB).
+            let paste_sent = if text.len() <= u16::MAX as usize {
+                self.net_tx
+                    .try_send(NetCommand::SendScrcpyText(TextInjectEvent { text }))
+                    .is_ok()
+            } else {
+                self.net_tx
+                    .try_send(NetCommand::SendScrcpyKey(KeyCodeEvent {
+                        action: KeyAction::Down,
+                        flags: 0,
+                        repeat: 0,
+                        android_keycode: 279, // KEYCODE_PASTE
+                        meta_state: 0,
+                    }))
+                    .is_ok()
+            };
+            if !paste_sent {
+                self.scrcpy_last_event = "Clipboard synced (paste queue full)".to_string();
+                return false;
+            }
         }
         self.scrcpy_last_event = if auto_paste {
-            "Clipboard pasted -> Android".to_string()
+            "Clipboard paste queued -> Android".to_string()
         } else {
-            "Clipboard synced -> Android".to_string()
+            "Clipboard sync queued -> Android".to_string()
         };
         true
     }
@@ -2116,11 +2149,14 @@ impl GubCamApp {
         let mut focus_tap: Option<(f32, f32)> = None;
         let mut focus_reticle_expired = false;
         let mut toast_expired = false;
+        enum PendingInputAction {
+            Key(KeyCodeEvent),
+            Text(String),
+        }
         let mut sys_ctrl_actions: Vec<SystemControlEvent> = Vec::new();
         let mut touch_actions: Vec<(TouchAction, i64, f32, f32)> = Vec::new();
         let mut scroll_actions: Vec<ScrollEvent> = Vec::new();
-        let mut key_actions: Vec<KeyCodeEvent> = Vec::new();
-        let mut text_actions: Vec<String> = Vec::new();
+        let mut input_actions: Vec<PendingInputAction> = Vec::new();
         let mut preview_canvas_rect: Option<Rect> = None;
 
         let camera_caps_ref = self.camera_caps.as_ref();
@@ -3235,7 +3271,8 @@ impl GubCamApp {
                                                             && !t.contains('\r')
                                                             && !t.contains('\n') =>
                                                     {
-                                                        text_actions.push(t.clone());
+                                                        input_actions
+                                                            .push(PendingInputAction::Text(t.clone()));
                                                     }
                                                     egui::Event::Key {
                                                         key,
@@ -3274,17 +3311,23 @@ impl GubCamApp {
                                                                 if modifiers.ctrl {
                                                                     meta |= 0x1000;
                                                                 }
-                                                                key_actions.push(KeyCodeEvent {
-                                                                    action: if *pressed {
-                                                                        KeyAction::Down
-                                                                    } else {
-                                                                        KeyAction::Up
-                                                                    },
-                                                                    flags: 0,
-                                                                    repeat: u16::from(*repeat),
-                                                                    android_keycode: kc,
-                                                                    meta_state: meta,
-                                                                });
+                                                                input_actions.push(
+                                                                    PendingInputAction::Key(
+                                                                        KeyCodeEvent {
+                                                                            action: if *pressed {
+                                                                                KeyAction::Down
+                                                                            } else {
+                                                                                KeyAction::Up
+                                                                            },
+                                                                            flags: 0,
+                                                                            repeat: u16::from(
+                                                                                *repeat,
+                                                                            ),
+                                                                            android_keycode: kc,
+                                                                            meta_state: meta,
+                                                                        },
+                                                                    ),
+                                                                );
                                                             }
                                                         }
                                                     }
@@ -4452,16 +4495,20 @@ impl GubCamApp {
             self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
             let _ = self.net_tx.try_send(NetCommand::SendScrcpyScroll(sc));
         }
-        for kc in key_actions {
-            self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
-            let _ = self.net_tx.try_send(NetCommand::SendScrcpyKey(kc));
-        }
-        for text in text_actions {
-            self.scrcpy_last_event = format!("Text: {text}");
-            self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
-            let _ = self
-                .net_tx
-                .try_send(NetCommand::SendScrcpyText(TextInjectEvent { text }));
+        for action in input_actions {
+            match action {
+                PendingInputAction::Key(kc) => {
+                    self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
+                    let _ = self.net_tx.try_send(NetCommand::SendScrcpyKey(kc));
+                }
+                PendingInputAction::Text(text) => {
+                    self.scrcpy_last_event = format!("Text: {text}");
+                    self.scrcpy_input_sent = self.scrcpy_input_sent.wrapping_add(1);
+                    let _ = self
+                        .net_tx
+                        .try_send(NetCommand::SendScrcpyText(TextInjectEvent { text }));
+                }
+            }
         }
 
         if request_ui_redraw {

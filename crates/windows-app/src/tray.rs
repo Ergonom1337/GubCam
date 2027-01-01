@@ -426,7 +426,7 @@ fn show_tray_context_menu(hwnd: HWND, proxy: &EventLoopProxy<AppEvent>) {
             hmenu,
             MF_STRING,
             MENU_ID_TOGGLE_MUTE,
-            w!("Toggle Mute Mic (Ctrl+M)"),
+            w!("Toggle Mute Mic (Ctrl+Alt+M)"),
         );
         let _ = AppendMenuW(
             hmenu,

@@ -143,6 +143,12 @@ final class UhidKeyboard {
             return writeCurrentReport(0);
         }
 
+        // Synchronize tracked modifiers with incoming metaState so missed key-up events
+        // (e.g. egui shortcuts or focus loss) never leave Ctrl/Shift/Alt stuck in /dev/uhid.
+        if ((metaState & META_CTRL_ON) == 0) pressedModifiers &= ~0x11;
+        if ((metaState & META_SHIFT_ON) == 0) pressedModifiers &= ~0x22;
+        if ((metaState & META_ALT_ON) == 0) pressedModifiers &= ~0x44;
+
         int usage = mapAndroidKeyToHidUsage(androidKeyCode);
         if (usage == 0) return false;
 

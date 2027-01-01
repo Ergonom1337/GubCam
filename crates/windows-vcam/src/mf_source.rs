@@ -549,8 +549,12 @@ impl IMFActivate_Impl for VCamActivate_Impl {
             .source
             .lock()
             .map_err(|_| Error::from_hresult(HRESULT(0x8000_FFFF_u32 as i32)))?;
-        let source = if let Some(ref existing) = *guard {
-            existing.0.clone()
+        let reusable = guard
+            .as_ref()
+            .filter(|existing| unsafe { existing.0.GetCharacteristics().is_ok() })
+            .map(|existing| existing.0.clone());
+        let source = if let Some(existing) = reusable {
+            existing
         } else {
             let created: IMFMediaSourceEx = VCamMediaSource::create()?;
             *guard = Some(SendCom(created.clone()));

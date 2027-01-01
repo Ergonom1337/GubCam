@@ -88,14 +88,42 @@ object CameraCapabilitiesHelper {
             }
         }
 
-        val probeIds = LinkedHashSet<String>()
-        probeIds.addAll(manager.cameraIdList)
-        // Probe hidden auxiliary camera IDs (Nothing Phone / Qualcomm / Xiaomi / OnePlus ultra-wide/tele).
-        for (extra in listOf("2", "3", "4", "5")) {
-            probeIds.add(extra)
+        val publicCameraIds = manager.cameraIdList.toSet()
+        // Collect non-standalone physical sub-camera IDs declared by PUBLIC logical cameras
+        // (API 28+). On Pixel/Samsung devices, camera "0" is a logical multi-camera whose
+        // physicalCameraIds (e.g. "2", "3") are NOT in cameraIdList and cannot be opened
+        // directly via openCamera(); skipping them lets the working "0@zoom=0.60" fallback run.
+        // We intentionally inspect only publicCameraIds so Qualcomm/Nothing devices where "0"
+        // is non-logical and hidden aux ID "2" IS standalone keep their 60 FPS ultra-wide lens.
+        val nonStandalonePhysicalIds = HashSet<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            for (pubId in publicCameraIds) {
+                try {
+                    val pubChars = manager.getCameraCharacteristics(pubId)
+                    val physIds = try {
+                        pubChars.physicalCameraIds
+                    } catch (_: Throwable) {
+                        emptySet()
+                    }
+                    for (physId in physIds) {
+                        if (physId !in publicCameraIds) {
+                            nonStandalonePhysicalIds.add(physId)
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
         }
 
-        val publicCameraIds = manager.cameraIdList.toSet()
+        val probeIds = LinkedHashSet<String>()
+        probeIds.addAll(manager.cameraIdList)
+        // Probe hidden auxiliary camera IDs (Nothing Phone / Qualcomm / Xiaomi / OnePlus ultra-wide/tele),
+        // skipping non-standalone physical sub-cameras of public logical cameras.
+        for (extra in listOf("2", "3", "4", "5")) {
+            if (extra !in nonStandalonePhysicalIds) {
+                probeIds.add(extra)
+            }
+        }
+
         for (id in probeIds) {
             try {
                 val chars = manager.getCameraCharacteristics(id)

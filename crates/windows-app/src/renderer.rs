@@ -1299,11 +1299,15 @@ impl VideoRenderer {
 
     pub fn clear_frame(&mut self) {
         self.has_live_frame = false;
-        self.master_yuv_dirty = false;
         self.sensor_rotation_steps = 0;
         self.is_front_camera = false;
         self.write_grade_uniform();
-        self.clear_master_standby();
+        if self.color_grade.privacy_shield {
+            self.master_yuv_dirty = true;
+        } else {
+            self.master_yuv_dirty = false;
+            self.clear_master_standby();
+        }
     }
 
     fn desired_master_dims(&self) -> (u32, u32) {
@@ -1459,7 +1463,6 @@ impl VideoRenderer {
         self.write_grade_uniform();
         if self.has_live_frame || self.color_grade.privacy_shield {
             self.master_yuv_dirty = true;
-            self.master_generation = self.master_generation.wrapping_add(1);
         } else {
             self.master_yuv_dirty = false;
             self.clear_master_standby();
@@ -1575,8 +1578,8 @@ impl VideoRenderer {
     /// Returns `true` if `master_view()` was recreated (dimensions changed), signaling the UI
     /// to update its registered native `egui::TextureId`.
     pub fn upload_frame_deferred(&mut self, frame: &DecodedFrame, submit_now: bool) -> bool {
-        if self.color_grade.freeze_frame {
-            return self.rerender_master();
+        if self.color_grade.freeze_frame && self.has_live_frame {
+            return false;
         }
 
         let w = frame.width.max(2);
@@ -1697,7 +1700,6 @@ impl VideoRenderer {
         } else {
             self.master_yuv_dirty = true;
         }
-        self.master_generation = self.master_generation.wrapping_add(1);
         self.has_live_frame = true;
 
         recreated
@@ -1719,6 +1721,18 @@ impl VideoRenderer {
 
     pub fn video_dimensions(&self) -> (u32, u32) {
         (self.video_width, self.video_height)
+    }
+
+    pub fn source_dimensions(&self) -> (u32, u32) {
+        (self.src_width, self.src_height)
+    }
+
+    pub fn sensor_rotation_steps(&self) -> u32 {
+        self.sensor_rotation_steps
+    }
+
+    pub fn is_front_camera(&self) -> bool {
+        self.is_front_camera
     }
 
     pub fn has_live_frame(&self) -> bool {
@@ -1968,7 +1982,11 @@ impl VideoRenderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 surface.configure(&self.device, config);
-                return false;
+                match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                    _ => return false,
+                }
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
@@ -2028,9 +2046,192 @@ impl VideoRenderer {
     }
 }
 
+/// Exact inverse of Steps 1–4 in `fs_main` WGSL shader: maps a preview click UV `(u, v)`
+/// (in output space `[0, 1] x [0, 1]`) through mirror, shifted aspect crop, inverse user
+/// rotation, and inverse front-camera mirror into the canonical upright camera frame UV
+/// (before `sensor_rot_steps`).
+pub fn map_preview_uv_to_canonical_camera_uv(
+    u_in: f32,
+    v_in: f32,
+    src_w: u32,
+    src_h: u32,
+    sensor_rot_steps: u32,
+    is_front: bool,
+    grade: ColorGradeParams,
+) -> (f32, f32) {
+    // 1. User mirror X / Y in output space
+    let mut u = u_in.clamp(0.0, 1.0);
+    let mut v = v_in.clamp(0.0, 1.0);
+    if grade.mirror_x {
+        u = 1.0 - u;
+    }
+    if grade.mirror_y {
+        v = 1.0 - v;
+    }
+
+    // 2. Shifted aspect crop matching `fs_main`
+    let aspect_mode = grade.aspect_mode & 0xF;
+    if aspect_mode != 0 {
+        let total_rot = (grade.rotation_steps + sensor_rot_steps) & 3;
+        let up_w = if (total_rot & 1) == 1 {
+            src_h as f32
+        } else {
+            src_w as f32
+        };
+        let up_h = if (total_rot & 1) == 1 {
+            src_w as f32
+        } else {
+            src_h as f32
+        };
+        let src_a = up_w / up_h.max(1.0);
+        let tgt_a = match aspect_mode {
+            1 => 16.0_f32 / 9.0,
+            2 => 4.0_f32 / 3.0,
+            3 => 1.0_f32,
+            _ => src_a,
+        };
+        let crop_off = grade.crop_offset.clamp(-1.0, 1.0);
+        if src_a > tgt_a {
+            let s = tgt_a / src_a;
+            let center = 0.5 + crop_off * 0.5 * (1.0 - s);
+            u = (u - 0.5) * s + center;
+        } else if src_a < tgt_a {
+            let s = src_a / tgt_a;
+            let center = 0.5 + crop_off * 0.5 * (1.0 - s);
+            v = (v - 0.5) * s + center;
+        }
+    }
+
+    // 3. Undo user rotation (0/1/2/3 CCW steps matching Android TextureView)
+    let (mut pu, pv) = match grade.rotation_steps & 3 {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        _ => (u, v),
+    };
+
+    // 4. Undo natural front-camera mirror BEFORE sensor rotation
+    if is_front {
+        pu = 1.0 - pu;
+    }
+
+    (pu.clamp(0.0, 1.0), pv.clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_uv_inverse_matches_wgsl_shader_full_grid() {
+        let src_dims = [(1920u32, 1080u32), (1080, 1920), (1440, 1080)];
+        let uvs = [
+            (0.0_f32, 0.0_f32),
+            (0.25, 0.35),
+            (0.5, 0.5),
+            (0.75, 0.2),
+            (1.0, 1.0),
+        ];
+        let crop_offsets = [-1.0_f32, 0.0, 1.0];
+        let mut checked = 0usize;
+
+        for &(sw, sh) in &src_dims {
+            for aspect_mode in 0..=3u32 {
+                for &crop_offset in &crop_offsets {
+                    for mirror_x in [false, true] {
+                        for mirror_y in [false, true] {
+                            for urot in 0..4u32 {
+                                for is_front in [false, true] {
+                                    for srot in 0..4u32 {
+                                        let grade = ColorGradeParams {
+                                            mirror_x,
+                                            mirror_y,
+                                            rotation_steps: urot,
+                                            aspect_mode,
+                                            crop_offset,
+                                            ..ColorGradeParams::default()
+                                        };
+                                        for &(u0, v0) in &uvs {
+                                            let (cu, cv) = map_preview_uv_to_canonical_camera_uv(
+                                                u0, v0, sw, sh, srot, is_front, grade,
+                                            );
+                                            // Apply Step 5 (sensor rotation) on the phone side:
+                                            let (su, sv) = match srot & 3 {
+                                                1 => (cv, 1.0 - cu),
+                                                2 => (1.0 - cu, 1.0 - cv),
+                                                3 => (1.0 - cv, cu),
+                                                _ => (cu, cv),
+                                            };
+
+                                            // Reference exact WGSL fs_main Steps 1..5:
+                                            let mut ru = u0;
+                                            let mut rv = v0;
+                                            if mirror_x {
+                                                ru = 1.0 - ru;
+                                            }
+                                            if mirror_y {
+                                                rv = 1.0 - rv;
+                                            }
+                                            if aspect_mode != 0 {
+                                                let total_rot = (urot + srot) & 3;
+                                                let up_w = if (total_rot & 1) == 1 {
+                                                    sh as f32
+                                                } else {
+                                                    sw as f32
+                                                };
+                                                let up_h = if (total_rot & 1) == 1 {
+                                                    sw as f32
+                                                } else {
+                                                    sh as f32
+                                                };
+                                                let src_a = up_w / up_h.max(1.0);
+                                                let tgt_a = match aspect_mode {
+                                                    1 => 16.0_f32 / 9.0,
+                                                    2 => 4.0_f32 / 3.0,
+                                                    3 => 1.0_f32,
+                                                    _ => src_a,
+                                                };
+                                                if src_a > tgt_a {
+                                                    let s = tgt_a / src_a;
+                                                    let center = 0.5 + crop_offset * 0.5 * (1.0 - s);
+                                                    ru = (ru - 0.5) * s + center;
+                                                } else if src_a < tgt_a {
+                                                    let s = src_a / tgt_a;
+                                                    let center = 0.5 + crop_offset * 0.5 * (1.0 - s);
+                                                    rv = (rv - 0.5) * s + center;
+                                                }
+                                            }
+                                            let (mut rpu, rpv) = match urot & 3 {
+                                                1 => (rv, 1.0 - ru),
+                                                2 => (1.0 - ru, 1.0 - rv),
+                                                3 => (1.0 - rv, ru),
+                                                _ => (ru, rv),
+                                            };
+                                            if is_front {
+                                                rpu = 1.0 - rpu;
+                                            }
+                                            let (rsu, rsv) = match srot & 3 {
+                                                1 => (rpv, 1.0 - rpu),
+                                                2 => (1.0 - rpu, 1.0 - rpv),
+                                                3 => (1.0 - rpv, rpu),
+                                                _ => (rpu, rpv),
+                                            };
+                                            assert!(
+                                                (su - rsu).abs() < 1e-5 && (sv - rsv).abs() < 1e-5,
+                                                "mismatch at sw={sw} sh={sh} am={aspect_mode} co={crop_offset} mx={mirror_x} my={mirror_y} urot={urot} front={is_front} srot={srot} uv=({u0},{v0}): got ({su},{sv}) ref ({rsu},{rsv})"
+                                            );
+                                            checked += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 11_520);
+    }
 
     #[test]
     fn nv12_layout_handles_standard_odd_and_4k_dims() {

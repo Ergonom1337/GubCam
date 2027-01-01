@@ -311,7 +311,7 @@ final class DeviceController {
         return stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
     }
 
-    void cleanup() {
+    synchronized void cleanup() {
         if (screenOffActive) {
             setScreenPowerMode(false);
         }

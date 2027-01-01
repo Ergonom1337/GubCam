@@ -73,6 +73,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify workspace version matches tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [[ -z "$CARGO_VER" ]]; then
+            echo "Could not read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VER" != "$VERSION" ]]; then
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              echo "Tag version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+              exit 1
+            else
+              echo "::warning::Dispatch version ($VERSION) differs from Cargo.toml workspace version ($CARGO_VER)"
+            fi
+          fi
+          echo "Verified Cargo.toml version=$CARGO_VER"
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -148,6 +169,8 @@ jobs:
           javac --release 11 -encoding UTF-8 -Xlint:deprecation -cp "$ANDROID_JAR" -d "$CLASSES_DIR" "${JAVA_FILES[@]}"
           mapfile -t CLASS_FILES < <(find "$CLASSES_DIR" -name "*.class" | sort)
           "$D8" --min-api 29 --lib "$ANDROID_JAR" --output "$OUT_JAR" "${CLASS_FILES[@]}"
+          test -s "$OUT_JAR"
+          unzip -l "$OUT_JAR" | grep -q "classes\.dex"
           ls -lh "$OUT_JAR"
 
       - name: Build Rust android-core native libraries (arm64-v8a, armeabi-v7a)
@@ -178,6 +201,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRAFT: ${{ inputs.draft }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -199,13 +223,13 @@ jobs:
               echo "ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must be set when ANDROID_KEYSTORE_B64 is provided." >&2
               exit 1
             fi
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KEYSTORE"
             export KS_PASS="$KEYSTORE_PASS"
             export K_ALIAS="$KEY_ALIAS"
             export K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
             echo "Using repository ANDROID_KEYSTORE_B64 secret for APK signing."
-          elif [[ "$EVENT_NAME" == "push" ]]; then
-            echo "Refusing to sign a tagged production release without ANDROID_KEYSTORE_B64." >&2
+          elif [[ "$EVENT_NAME" == "push" || "$INPUT_DRAFT" != "true" ]]; then
+            echo "Refusing to sign a non-draft release without ANDROID_KEYSTORE_B64." >&2
             exit 1
           else
             echo "::warning::ANDROID_KEYSTORE_B64 secret is not set; generating ephemeral signing key (will NOT update over existing installs)."
@@ -255,6 +279,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify workspace version matches tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [[ -z "$CARGO_VER" ]]; then
+            echo "Could not read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VER" != "$VERSION" ]]; then
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              echo "Tag version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+              exit 1
+            else
+              echo "::warning::Dispatch version ($VERSION) differs from Cargo.toml workspace version ($CARGO_VER)"
+            fi
+          fi
+          echo "Verified Cargo.toml version=$CARGO_VER"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -271,14 +316,17 @@ jobs:
         shell: pwsh
         run: |
           cargo test -p core-proto -p core-audio -p android-core -p windows-vcam -p windows-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build windows-vcam (static CRT) & windows-app
         shell: pwsh
         run: |
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --release -p windows-vcam
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
           cargo build --release -p windows-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download official Android platform-tools (adb)
         shell: pwsh
@@ -342,6 +390,7 @@ jobs:
           }
           if (-not $makensis) {
             choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
           & $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$env:VERSION" /V3 "installer\gubcam.nsi"
@@ -384,7 +433,11 @@ jobs:
           VERSION: ${{ needs.build-android-and-agent.outputs.version }}
         run: |
           awk -v ver="$VERSION" '
-            index($0, "## [" ver "]") == 1 { found=1; next }
+            BEGIN { prefix = "## [" ver "]" }
+            index($0, prefix) == 1 {
+              next_ch = substr($0, length(prefix) + 1, 1)
+              if (next_ch == "" || next_ch ~ /[ \t(-]/) { found=1; next }
+            }
             found && index($0, "## [") == 1 { exit }
             found { print }
           ' CHANGELOG.md > release-notes.md || true

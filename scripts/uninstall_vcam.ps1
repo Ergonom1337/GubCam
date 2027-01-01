@@ -21,6 +21,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Re-launch under 64-bit PowerShell when invoked from a 32-bit host so COM/registry target 64-bit view.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $sysNativePs = Join-Path $env:WINDIR "SysNative\WindowsPowerShell\v1.0\powershell.exe"
+    $fwdArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if (-not [string]::IsNullOrWhiteSpace($DllPath)) {
+        $fwdArgs += @("-DllPath", $DllPath)
+    }
+    if ($Force) {
+        $fwdArgs += "-Force"
+    }
+    & $sysNativePs @fwdArgs
+    exit $LASTEXITCODE
+}
+
 $Clsid = "{D8B5E7A1-4C3F-4E9A-9B2D-7F1C6A8E5D01}"
 $RootRegKey = "HKLM:\SOFTWARE\GubCam"
 $RegSubkey = "$RootRegKey\VCam"
@@ -40,12 +54,14 @@ $ringPath = ""
 
 # Read existing registration metadata from HKLM:\SOFTWARE\GubCam\VCam
 if (Test-Path -Path $RegSubkey) {
-    $props = Get-ItemProperty -Path $RegSubkey
-    if ([string]::IsNullOrWhiteSpace($DllPath) -and ($props.PSObject.Properties.Name -contains "DllPath")) {
-        $DllPath = [string]$props.DllPath
-    }
-    if ($props.PSObject.Properties.Name -contains "RingPath") {
-        $ringPath = [string]$props.RingPath
+    $props = Get-ItemProperty -Path $RegSubkey -ErrorAction SilentlyContinue
+    if ($null -ne $props) {
+        if ([string]::IsNullOrWhiteSpace($DllPath) -and ($props.PSObject.Properties.Name -contains "DllPath")) {
+            $DllPath = [string]$props.DllPath
+        }
+        if ($props.PSObject.Properties.Name -contains "RingPath") {
+            $ringPath = [string]$props.RingPath
+        }
     }
 }
 

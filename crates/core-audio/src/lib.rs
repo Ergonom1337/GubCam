@@ -268,4 +268,92 @@ mod tests {
         assert_eq!(drained[0], 1200.0);
         assert_eq!(drained[4799], 5999.0);
     }
+
+    #[test]
+    fn opus_empty_packet_does_not_emit_120ms_plc_burst() {
+        let mut dec = AudioDecoder::new(AudioCodecKind::Opus { bitrate_bps: 64_000 }, 1, 480)
+            .expect("opus dec");
+        let mut out = vec![1.0_f32; 16];
+        let frames = dec
+            .decode_to_f32_unit(&[], &mut out)
+            .expect("empty packet should succeed cleanly");
+        assert_eq!(frames, 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn noise_gate_closes_when_vad_threshold_below_hysteresis() {
+        let cfg = DspConfig {
+            rnnoise_enabled: false,
+            noise_gate_enabled: true,
+            vad_threshold: 0.05,
+            gain_db: 0.0,
+            limiter_enabled: false,
+            aec_enabled: false,
+            muted: false,
+        };
+        let mut chain = AudioDspChain::new(cfg);
+        let loud = vec![0.4_f32; RNNOISE_FRAME_SAMPLES];
+        let mut out = vec![0.0_f32; RNNOISE_FRAME_SAMPLES];
+        for _ in 0..8 {
+            chain.process_mono_unit_into(&loud, &mut out);
+        }
+        let open_rms = out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32;
+        assert!(open_rms > 0.01, "gate should open on loud input, got {open_rms}");
+
+        // Feed quiet non-zero signal below half threshold (0.025) so vad_prob falls near 0.
+        let quiet = vec![0.0005_f32; RNNOISE_FRAME_SAMPLES];
+        for _ in 0..80 {
+            chain.process_mono_unit_into(&quiet, &mut out);
+        }
+        let closed_peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            closed_peak < 1.0e-5,
+            "gate must close on silence when vad_threshold=0.05, got peak {closed_peak}"
+        );
+    }
+
+    #[test]
+    fn muted_zero_feed_drains_dsp_without_nan_or_clicks() {
+        let mut cfg = DspConfig {
+            rnnoise_enabled: true,
+            noise_gate_enabled: true,
+            vad_threshold: 0.2,
+            gain_db: 6.0,
+            limiter_enabled: true,
+            aec_enabled: false,
+            muted: false,
+        };
+        let mut chain = AudioDspChain::new(cfg);
+        let mut out = Vec::new();
+
+        // Warm up RNNoise + gate + limiter with loud 440 Hz speech-level sine.
+        let loud = sine_f32(RNNOISE_FRAME_SAMPLES, 440.0, 0.7);
+        for _ in 0..8 {
+            let m = chain.process_mono_unit_into(&loud, &mut out);
+            assert!(out.iter().all(|s| s.is_finite()));
+            assert!(m.peak_dbfs.is_finite());
+        }
+
+        // Mute and feed exact zeros (mirrors Windows net.rs RemoteMuteChanged zero-feed path).
+        cfg.muted = true;
+        chain.set_config(cfg);
+        let zeros = vec![0.0_f32; RNNOISE_FRAME_SAMPLES];
+        let mut prev_peak = f32::INFINITY;
+        for step in 0..10 {
+            let m = chain.process_mono_unit_into(&zeros, &mut out);
+            assert_eq!(out.len(), RNNOISE_FRAME_SAMPLES);
+            assert!(out.iter().all(|s| s.is_finite()), "NaN/Inf on muted drain step {step}");
+            let frame_peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                frame_peak <= prev_peak + 1.0e-4,
+                "muted drain must decay without clicks: step={step} prev={prev_peak} cur={frame_peak}"
+            );
+            prev_peak = frame_peak;
+            assert!(m.peak_dbfs.is_finite());
+            if step >= 2 {
+                assert_eq!(frame_peak, 0.0, "muted zero feed must reach exact silence by step {step}");
+            }
+        }
+    }
 }

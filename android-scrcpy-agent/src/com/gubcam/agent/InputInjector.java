@@ -225,7 +225,7 @@ final class InputInjector {
         if (msg == null) return;
         // Detect Windows-habit Alt+Shift to switch Android keyboard layout cleanly.
         // Ctrl+Space passes straight through UHID naturally so Android toggles once without double-toggling.
-        if (msg.action == 0) {
+        if (msg.action == 0 && msg.repeat == 0) {
             boolean isAltWithShift = (msg.androidKeyCode == 57 || msg.androidKeyCode == 58)
                     && (msg.metaState & 0x01) != 0;
             boolean isShiftWithAlt = (msg.androidKeyCode == 59 || msg.androidKeyCode == 60)

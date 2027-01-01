@@ -130,6 +130,7 @@ impl Lut3D {
     /// Supports `TITLE`, `LUT_3D_SIZE` (`2..=65`), `DOMAIN_MIN`, `DOMAIN_MAX`, `#` comments,
     /// and blank lines. Input RGB triplets are normalized against `[domain_min, domain_max]`.
     pub fn parse_cube(content: &str) -> Result<Self, String> {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let mut title = String::from("Custom LUT");
         let mut size: Option<u32> = None;
         let mut domain_min = [0.0_f32, 0.0_f32, 0.0_f32];
@@ -446,5 +447,15 @@ DOMAIN_MAX 0.9375 0.9375 0.9375
             assert!(!preset.label_ru().is_empty());
             assert!(!preset.label_en().is_empty());
         }
+    }
+
+    #[test]
+    fn parse_cube_with_utf8_bom_succeeds() {
+        let cube = "\u{FEFF}TITLE \"BOM Cube\"\nLUT_3D_SIZE 2\n\
+0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let lut = Lut3D::parse_cube(cube).expect("BOM-prefixed .cube should parse cleanly");
+        assert_eq!(lut.title, "BOM Cube");
+        assert_eq!(lut.size, 2);
+        assert_eq!(&lut.data_rgba8[28..32], &[255, 255, 255, 255]);
     }
 }

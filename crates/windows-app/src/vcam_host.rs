@@ -125,12 +125,20 @@ impl VCamHostBridge {
     }
 
     pub fn status_badge(&self) -> &'static str {
+        self.status_badge_for_mode(false)
+    }
+
+    pub fn status_badge_for_mode(&self, audio_only: bool) -> &'static str {
         if !self.vcam_enabled {
             "Disabled"
         } else if self.producer.is_none() {
             "SHM Unavailable"
         } else if !self.video_source_active {
-            "Standby (Audio-Only Mode)"
+            if audio_only {
+                "Standby (Audio-Only)"
+            } else {
+                "Standby"
+            }
         } else if self.privacy_shield {
             "Privacy Shield"
         } else if self.freeze_frame {
@@ -792,7 +800,8 @@ mod tests {
         let (_, st_a, live_a) = consumer.read_latest_nv12_into(640, 360, &mut out);
         assert_eq!(st_a, ProducerState::Offline);
         assert!(!live_a);
-        assert_eq!(host.status_badge(), "Standby (Audio-Only Mode)");
+        assert_eq!(host.status_badge(), "Standby");
+        assert_eq!(host.status_badge_for_mode(true), "Standby (Audio-Only)");
 
         // Returning to CameraAudio resumes streaming
         host.set_video_source_active(true);

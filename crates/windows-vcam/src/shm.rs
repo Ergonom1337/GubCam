@@ -104,7 +104,11 @@ pub struct VCamSharedHeader {
     pub slot_byte_capacity: AtomicU32,
     pub active_consumers: AtomicU32,
     pub requested_fps_x100: AtomicU32,
-    pub reserved_cl0: [u8; 36],
+    pub _pad_cl0: u32,
+    /// Approximate Unix epoch (seconds) of the Windows boot that last initialized this ring.
+    /// Used to clear stale `active_consumers` / `reading_slot_mask` / `producer_state` after reboot.
+    pub boot_epoch_sec: AtomicU64,
+    pub reserved_cl0: [u8; 24],
 
     // --- Cache Line 1: Producer state ---
     pub producer_pid: AtomicU32,
@@ -398,6 +402,22 @@ impl SharedRegion {
 
     fn ensure_initialized(&self) {
         let header = self.header();
+        let cur_boot = current_boot_epoch_sec();
+        let reset_volatile_state = || {
+            header.active_consumers.store(0, Ordering::Release);
+            header.producer_pid.store(0, Ordering::Release);
+            header
+                .producer_state
+                .store(ProducerState::Offline as u32, Ordering::Release);
+            header.producer_heartbeat_ms.store(0, Ordering::Release);
+            header.published_seq.store(0, Ordering::Release);
+            header.latest_slot_idx.store(0, Ordering::Release);
+            header.reading_slot_mask.store(0, Ordering::Release);
+            for slot in &header.slots {
+                slot.frame_seq.store(0, Ordering::Release);
+            }
+        };
+
         if header.magic.load(Ordering::Acquire) == SHM_MAGIC {
             let _ = header.requested_fps_x100.compare_exchange(
                 0,
@@ -405,6 +425,28 @@ impl SharedRegion {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             );
+            let stored_boot = header.boot_epoch_sec.load(Ordering::Acquire);
+            if stored_boot == 0 {
+                if header
+                    .boot_epoch_sec
+                    .compare_exchange(0, cur_boot, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let now_ms = unsafe { GetTickCount64() };
+                    let hb = header.producer_heartbeat_ms.load(Ordering::Acquire);
+                    if hb > now_ms {
+                        reset_volatile_state();
+                    }
+                }
+            } else if cur_boot > 0 && cur_boot.abs_diff(stored_boot) > 60 {
+                if header
+                    .boot_epoch_sec
+                    .compare_exchange(stored_boot, cur_boot, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    reset_volatile_state();
+                }
+            }
             return;
         }
 
@@ -424,6 +466,7 @@ impl SharedRegion {
                     .store(SLOT_BYTE_CAPACITY as u32, Ordering::Relaxed);
                 header.active_consumers.store(0, Ordering::Relaxed);
                 header.requested_fps_x100.store(3000, Ordering::Relaxed);
+                header.boot_epoch_sec.store(cur_boot, Ordering::Relaxed);
                 header.producer_pid.store(0, Ordering::Relaxed);
                 header
                     .producer_state
@@ -461,10 +504,20 @@ impl SharedRegion {
                     .slot_byte_capacity
                     .store(SLOT_BYTE_CAPACITY as u32, Ordering::Relaxed);
                 header.requested_fps_x100.store(3000, Ordering::Relaxed);
+                header.boot_epoch_sec.store(cur_boot, Ordering::Relaxed);
                 header.magic.store(SHM_MAGIC, Ordering::Release);
             }
         }
     }
+}
+
+fn current_boot_epoch_sec() -> u64 {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let uptime_ms = unsafe { GetTickCount64() };
+    unix_ms.saturating_sub(uptime_ms) / 1000
 }
 
 impl Drop for SharedRegion {
@@ -543,6 +596,14 @@ impl VCamRingProducer {
             .header()
             .producer_heartbeat_ms
             .store(now_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_raw_heartbeat_ms_for_test(&self, ms: u64) {
+        self.region
+            .header()
+            .producer_heartbeat_ms
+            .store(ms, Ordering::Release);
     }
 
     fn validate_frame_dims(width: u32, height: u32) -> Result<(usize, usize), String> {
@@ -1038,7 +1099,8 @@ impl VCamRingConsumer {
         let now_ms = unsafe { GetTickCount64() };
         let alive = matches!(state, ProducerState::Streaming | ProducerState::Frozen)
             && heartbeat_ms > 0
-            && now_ms.saturating_sub(heartbeat_ms) <= HEARTBEAT_TIMEOUT_MS
+            && now_ms >= heartbeat_ms
+            && (now_ms - heartbeat_ms) <= HEARTBEAT_TIMEOUT_MS
             && published_seq > 0;
 
         if !alive {

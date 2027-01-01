@@ -79,6 +79,11 @@ class GubCamAudioService : Service() {
                 }
                 acquireWakeLock()
                 startOrUpdateStreamer()
+                jniExecutor.execute {
+                    try {
+                        NativeBridge.sendMuteState(currentMuted)
+                    } catch (_: Throwable) {}
+                }
                 GubCamAudioServiceBus.isRunning.set(true)
             }
 
@@ -164,6 +169,17 @@ class GubCamAudioService : Service() {
             },
             onError = { err ->
                 GubCamAudioServiceBus.onError?.invoke(err)
+            },
+            onStopped = {
+                stopCaptureAndRelease()
+                GubCamAudioServiceBus.onStoppedFromNotification?.invoke()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+                stopSelf()
             },
         )
         audioStreamer = streamer

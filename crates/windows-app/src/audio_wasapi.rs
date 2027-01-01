@@ -734,7 +734,7 @@ mod win {
     }
 
     unsafe fn open_wasapi_stream(device: &IMMDevice) -> Result<ActiveStream, String> {
-        let audio_client: IAudioClient = imm_device_activate(device, CLSCTX_ALL)
+        let mut audio_client: IAudioClient = imm_device_activate(device, CLSCTX_ALL)
             .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
 
         let stream_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -751,6 +751,12 @@ mod win {
             None,
         );
         if let Err(ext_err) = init_ext {
+            // WASAPI contract: never call Initialize() twice on a failed IAudioClient;
+            // drop it and re-activate a fresh instance for the fallback format.
+            drop(audio_client);
+            audio_client = imm_device_activate(device, CLSCTX_ALL).map_err(|e| {
+                format!("IMMDevice::Activate(IAudioClient fallback) failed (ext: {ext_err}): {e}")
+            })?;
             let basic_fmt = make_float_stereo_basic();
             audio_client
                 .Initialize(
@@ -903,7 +909,7 @@ mod win {
                 continue;
             };
 
-            let is_default_speakers = chosen.kind == EndpointKind::Speakers;
+            let is_default_speakers = chosen.kind == EndpointKind::Speakers && chosen.is_default;
             shared
                 .primary_is_default_speakers
                 .store(is_default_speakers, Ordering::Release);
@@ -941,7 +947,7 @@ mod win {
                 "WASAPI primary audio render stream started"
             );
 
-            let mut last_status_update = Instant::now() - Duration::from_secs(1);
+            let mut last_status_update: Option<Instant> = None;
             let mut idle_timeouts: u32 = 0;
 
             while !shared.stop.load(Ordering::Acquire)
@@ -952,8 +958,10 @@ mod win {
                     idle_timeouts = 0;
                     match pump_audio_frames(&stream, &shared.jitter, &mut mono_scratch) {
                         Ok((buffered_ms, underruns)) => {
-                            if last_status_update.elapsed() >= Duration::from_millis(40) {
-                                last_status_update = Instant::now();
+                            if last_status_update
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
+                            {
+                                last_status_update = Some(Instant::now());
                                 update_status(
                                     &shared,
                                     AudioOutputStatus {

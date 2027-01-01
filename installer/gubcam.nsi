@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 
 !define APP_NAME "GubCam"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.2"
+  !define APP_VERSION "0.1.3"
 !endif
 !define APP_PUBLISHER "GubCam Developers"
 !define APP_EXE "GubCam.exe"
@@ -121,9 +121,7 @@ Section "$(SEC_CORE_TITLE)" SecCore
   SetOutPath "$INSTDIR"
   File "..\dist\windows\${APP_EXE}"
   ; Clean up any previous deferred-delete backups
-  Delete "$INSTDIR\${VCAM_DLL}.old"
-  Delete "$INSTDIR\${VCAM_DLL}.old2"
-  Delete "$INSTDIR\${VCAM_DLL}.old3"
+  Delete "$INSTDIR\${VCAM_DLL}.old*"
 
   ; Release existing windows_vcam.dll if locked by FrameServer or an open app (Discord/Telegram/OBS)
   IfFileExists "$INSTDIR\${VCAM_DLL}" 0 vcam_copy_ready
@@ -155,8 +153,10 @@ Section "$(SEC_CORE_TITLE)" SecCore
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 adb_copy_ready
-      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq \"$INSTDIR\adb.exe\" } | Stop-Process -Force -ErrorAction SilentlyContinue"'
+      System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_ADB_PATH", w "$INSTDIR\adb.exe")'
+      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq $$env:GUBCAM_ADB_PATH } | Stop-Process -Force -ErrorAction SilentlyContinue"'
       Pop $R0
+      System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_ADB_PATH", p 0)'
       Sleep 400
       Delete "$INSTDIR\adb.exe"
   adb_copy_ready:
@@ -205,8 +205,10 @@ Section "$(SEC_VCAM_TITLE)" SecVCam
   StrCpy $1 "$0\vcam_ring.shm"
   SetShellVarContext current
 
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { param([string]$$p, [long]$$len) $$fs = $$null; try { $$fs=[IO.File]::Open($$p,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite); if ($$fs.Length -ne $$len) { $$fs.SetLength($$len) } } finally { if ($$null -ne $$fs) { $$fs.Dispose() } } }" "$1" ${RING_TOTAL_BYTES}'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_RING_PATH", w "$1")'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { $$p = $$env:GUBCAM_RING_PATH; [long]$$len = ${RING_TOTAL_BYTES}; $$fs = $$null; try { $$fs=[IO.File]::Open($$p,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite); if ($$fs.Length -ne $$len) { $$fs.SetLength($$len) } } finally { if ($$null -ne $$fs) { $$fs.Dispose() } } }"'
   Pop $R0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_RING_PATH", p 0)'
 
   ; Grant ACLs for Session 0 LOCAL SERVICE (*S-1-5-19), ALL APPLICATION PACKAGES (*S-1-15-2-1),
   ; INTERACTIVE (*S-1-5-4), and Users (*S-1-5-32-545) so FrameServer and apps can load/map VCam IPC
@@ -271,9 +273,10 @@ Section "Uninstall"
   Sleep 200
 
   ; 2. Stop FrameServer first so windows_vcam.dll and vcam_ring.shm can be removed cleanly
-  IfFileExists "$INSTDIR\${VCAM_DLL}" 0 +2
+  ${If} ${FileExists} "$INSTDIR\${VCAM_DLL}"
     nsExec::ExecToLog 'regsvr32.exe /u /s "$INSTDIR\${VCAM_DLL}"'
     Pop $R0
+  ${EndIf}
   nsExec::ExecToLog 'sc.exe stop FrameServer'
   Pop $R0
   Sleep 1000
@@ -283,8 +286,11 @@ Section "Uninstall"
   DeleteRegKey HKLM "${REG_VCAM_KEY}"
   SetShellVarContext all
   Delete "$APPDATA\GubCam\ipc\vcam_ring.shm"
-  IfFileExists "$APPDATA\GubCam\ipc\vcam_ring.shm" 0 +2
+  ${If} ${FileExists} "$APPDATA\GubCam\ipc\vcam_ring.shm"
     Delete /REBOOTOK "$APPDATA\GubCam\ipc\vcam_ring.shm"
+    RMDir /REBOOTOK "$APPDATA\GubCam\ipc"
+    RMDir /REBOOTOK "$APPDATA\GubCam"
+  ${EndIf}
   RMDir /r "$APPDATA\GubCam\ipc"
   RMDir "$APPDATA\GubCam"
   SetShellVarContext current
@@ -303,14 +309,16 @@ Section "Uninstall"
     Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}"
     RMDir /REBOOTOK "$INSTDIR"
   un_vcam_removed:
-  Delete "$INSTDIR\${VCAM_DLL}.old"
-  Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old"
-  Delete "$INSTDIR\${VCAM_DLL}.old1"
-  Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old1"
-  Delete "$INSTDIR\${VCAM_DLL}.old2"
-  Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old2"
-  Delete "$INSTDIR\${VCAM_DLL}.old3"
-  Delete /REBOOTOK "$INSTDIR\${VCAM_DLL}.old3"
+  ; Remove all deferred-delete .old* backups (including .old1 and .old4+)
+  FindFirst $R2 $R3 "$INSTDIR\${VCAM_DLL}.old*"
+  un_old_loop:
+    StrCmp $R3 "" un_old_done
+    Delete "$INSTDIR\$R3"
+    Delete /REBOOTOK "$INSTDIR\$R3"
+    FindNext $R2 $R3
+    Goto un_old_loop
+  un_old_done:
+  FindClose $R2
   Delete "$INSTDIR\gubcam-agent.jar"
   IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
     nsExec::ExecToLog '"$INSTDIR\adb.exe" kill-server'
@@ -318,8 +326,10 @@ Section "Uninstall"
     Sleep 300
     Delete "$INSTDIR\adb.exe"
     IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed
-      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq \"$INSTDIR\adb.exe\" } | Stop-Process -Force -ErrorAction SilentlyContinue"'
+      System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_ADB_PATH", w "$INSTDIR\adb.exe")'
+      nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq $$env:GUBCAM_ADB_PATH } | Stop-Process -Force -ErrorAction SilentlyContinue"'
       Pop $R0
+      System::Call 'kernel32::SetEnvironmentVariableW(w "GUBCAM_ADB_PATH", p 0)'
       Sleep 400
       Delete "$INSTDIR\adb.exe"
       IfFileExists "$INSTDIR\adb.exe" 0 un_adb_removed

@@ -266,6 +266,31 @@ pub fn window_pos_to_norm_uv(
     }
 }
 
+pub fn window_pos_to_norm_uv_clamped(
+    pos_x: f32,
+    pos_y: f32,
+    win_w: u32,
+    win_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+) -> Option<(f32, f32)> {
+    if win_w == 0 || win_h == 0 || vid_w == 0 || vid_h == 0 {
+        return None;
+    }
+    let src_aspect = vid_w as f32 / vid_h as f32;
+    let dst_aspect = win_w as f32 / win_h as f32;
+    let (scale_x, scale_y) = if dst_aspect > src_aspect {
+        (src_aspect / dst_aspect, 1.0_f32)
+    } else {
+        (1.0_f32, dst_aspect / src_aspect)
+    };
+    let uv_x = pos_x / win_w as f32;
+    let uv_y = pos_y / win_h as f32;
+    let cx = (uv_x - 0.5) / scale_x + 0.5;
+    let cy = (uv_y - 0.5) / scale_y + 0.5;
+    Some((cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)))
+}
+
 /// Read-only Win32 clipboard text reader (`CF_UNICODETEXT`).
 pub fn read_clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
@@ -410,11 +435,8 @@ impl Drop for AdbScrcpyGuard {
             let _ = c.kill();
             let _ = c.wait();
         }
-        // Only run device-wide cleanup if no newer scrcpy session superseded this guard.
-        if SCRCPY_SESSION_GEN.load(Ordering::Acquire) != self.gen {
-            return;
-        }
         // Offload blocking adb subprocesses so Drop never stalls a Tokio worker thread.
+        // Always remove our own `adb forward` port even if a newer session superseded us.
         let adb_path = self.adb_path.clone();
         let serial = self.serial.clone();
         let local_port = self.local_port;
@@ -422,6 +444,16 @@ impl Drop for AdbScrcpyGuard {
         let _ = std::thread::Builder::new()
             .name("gubcam-scrcpy-cleanup".to_string())
             .spawn(move || {
+                let _ = Command::new(&adb_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-s",
+                        &serial,
+                        "forward",
+                        "--remove",
+                        &format!("tcp:{local_port}"),
+                    ])
+                    .output();
                 if SCRCPY_SESSION_GEN.load(Ordering::Acquire) != gen {
                     return;
                 }
@@ -429,6 +461,9 @@ impl Drop for AdbScrcpyGuard {
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["-s", &serial, "shell", "pkill -f '[c]om.gubcam.agent.Main'"])
                     .output();
+                if SCRCPY_SESSION_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
                 let _ = Command::new(&adb_path)
                     .creation_flags(CREATE_NO_WINDOW)
                     .args([
@@ -444,16 +479,6 @@ impl Drop for AdbScrcpyGuard {
                         "--ez",
                         "active",
                         "false",
-                    ])
-                    .output();
-                let _ = Command::new(&adb_path)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "-s",
-                        &serial,
-                        "forward",
-                        "--remove",
-                        &format!("tcp:{local_port}"),
                     ])
                     .output();
             });
@@ -1124,6 +1149,19 @@ mod tests {
         let center = window_pos_to_norm_uv(960.0, 540.0, 1920, 1080, 540, 960).unwrap();
         assert!((center.0 - 0.5).abs() < 0.001);
         assert!((center.1 - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn clean_feed_letterbox_clamped_keeps_edge_coords_in_bars() {
+        let left_bar =
+            window_pos_to_norm_uv_clamped(10.0, 270.0, 1920, 1080, 540, 960).unwrap();
+        assert_eq!(left_bar.0, 0.0);
+        assert!((left_bar.1 - 0.25).abs() < 0.001);
+        let right_bar =
+            window_pos_to_norm_uv_clamped(1910.0, 810.0, 1920, 1080, 540, 960).unwrap();
+        assert_eq!(right_bar.0, 1.0);
+        assert!((right_bar.1 - 0.75).abs() < 0.001);
+        assert_eq!(window_pos_to_norm_uv_clamped(10.0, 10.0, 0, 1080, 540, 960), None);
     }
 
     #[test]

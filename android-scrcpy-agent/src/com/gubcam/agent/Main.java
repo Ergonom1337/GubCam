@@ -68,6 +68,8 @@ public final class Main {
         Thread ctrlThread = null;
 
         try {
+            Runtime.getRuntime().addShutdownHook(
+                    new Thread(deviceController::cleanup, "gubcam-shutdown"));
             server = new LocalServerSocket(socketName);
             System.out.println("[gubcam-agent] Listening on localabstract:" + socketName);
             client = server.accept();
@@ -91,9 +93,19 @@ public final class Main {
                 ctrlSrv.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 51749), 4);
                 ctrlServer = ctrlSrv;
                 ctrlThread = new Thread(() -> {
-                    while (!Thread.currentThread().isInterrupted()) {
-                        try (java.net.Socket ctrlConn = ctrlSrv.accept()) {
-                            int b = ctrlConn.getInputStream().read();
+                    while (!Thread.currentThread().isInterrupted() && !ctrlSrv.isClosed()) {
+                        java.net.Socket ctrlConn;
+                        try {
+                            ctrlConn = ctrlSrv.accept();
+                        } catch (IOException e) {
+                            if (ctrlSrv.isClosed() || Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+                            continue;
+                        }
+                        try (java.net.Socket conn = ctrlConn) {
+                            conn.setSoTimeout(2000);
+                            int b = conn.getInputStream().read();
                             if (b == 'C' || b == 'A') {
                                 int modeVariant = (b == 'A') ? 1 : 0;
                                 byte[] req = ProtoCodec.encodeSetOperatingModeReq(modeVariant);
@@ -114,8 +126,8 @@ public final class Main {
                                     enc.setTargetFps((b == '3') ? 30 : 60);
                                 }
                             }
-                        } catch (IOException e) {
-                            return;
+                        } catch (IOException ignored) {
+                            // Isolate per-client errors so port 51749 remains alive.
                         } catch (Throwable ignored) {}
                     }
                 }, "gubcam-scrcpy-ctrl");
@@ -206,10 +218,15 @@ public final class Main {
                         case ProtoCodec.MSG_TEXT_INJECT:
                             injector.injectText(ProtoCodec.decodeTextInject(frame.payload));
                             break;
-                        case ProtoCodec.MSG_SYSTEM_CONTROL:
-                            deviceController.handleSystemControl(
-                                    ProtoCodec.decodeSystemControl(frame.payload));
+                        case ProtoCodec.MSG_SYSTEM_CONTROL: {
+                            ProtoCodec.SystemControlMsg sys = ProtoCodec.decodeSystemControl(frame.payload);
+                            if (sys != null && sys.opcode == 13) {
+                                // RemoteDisconnect: exit cleanly so finally runs deviceController.cleanup()
+                                throw new IOException("RemoteDisconnect requested");
+                            }
+                            deviceController.handleSystemControl(sys);
                             break;
+                        }
                         default:
                             break;
                     }

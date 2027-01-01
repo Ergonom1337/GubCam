@@ -2,7 +2,7 @@
 //! and built-in H.264 / Audio loopback self-test senders.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +83,10 @@ pub enum AppEvent {
     NewFrameReady,
     StatusChanged(StreamStatusUpdate),
     OperatingModeChanged(OperatingMode),
+    ModeSwitchRejected {
+        active_mode: OperatingMode,
+        error: Option<String>,
+    },
     AudioConfigChanged(AudioConfigPayload),
     VideoConfigChanged {
         codec: VideoCodec,
@@ -94,6 +98,7 @@ pub enum AppEvent {
     /// Throttled (~500ms) heartbeat emitted whenever any valid frame arrives from the phone.
     SessionActivity,
     AudioMeterUpdated,
+    RemoteMuteChanged(bool),
     AudioEndpointsRefreshed(Vec<AudioEndpointInfo>),
     LoopbackStopped,
     AudioLoopbackStopped,
@@ -540,24 +545,30 @@ async fn read_frame_async<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Fra
     })
 }
 
-/// Async write of a single `core-proto` v1 frame.
+/// Async write of a single `core-proto` v1 frame with a bounded write timeout so
+/// dead/half-open Wi-Fi sockets cannot wedge `tx_task` for 20-120s.
 async fn write_frame_async(stream: &mut OwnedWriteHalf, frame: &Frame) -> Result<(), String> {
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
     let hdr = frame.header.encode();
-    stream
-        .write_all(&hdr)
-        .await
-        .map_err(|e| format!("header write error: {e}"))?;
-    if !frame.payload.is_empty() {
+    tokio::time::timeout(WRITE_TIMEOUT, async {
         stream
-            .write_all(&frame.payload)
+            .write_all(&hdr)
             .await
-            .map_err(|e| format!("payload write error: {e}"))?;
-    }
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("socket flush error: {e}"))?;
-    Ok(())
+            .map_err(|e| format!("header write error: {e}"))?;
+        if !frame.payload.is_empty() {
+            stream
+                .write_all(&frame.payload)
+                .await
+                .map_err(|e| format!("payload write error: {e}"))?;
+        }
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("socket flush error: {e}"))?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "socket write timed out (5s)".to_string())?
 }
 
 /// Async read of a single `core-proto` v1 frame, optionally decrypting via `rx_cipher`.
@@ -629,6 +640,13 @@ fn push_status(proxy: &EventLoopProxy<AppEvent>, update: StreamStatusUpdate) {
     let _ = proxy.send_event(AppEvent::StatusChanged(update));
 }
 
+#[derive(Default)]
+struct ActivePeerGuard {
+    session_alive: bool,
+    device_uuid: Option<String>,
+    peer_ip: Option<IpAddr>,
+}
+
 struct HandshakedSession {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
@@ -688,6 +706,8 @@ async fn perform_server_handshake(
     stream: TcpStream,
     peer: SocketAddr,
     active_qr_token: Arc<Mutex<String>>,
+    peer_guard: Option<Arc<Mutex<ActivePeerGuard>>>,
+    scrcpy_active: Option<Arc<AtomicBool>>,
 ) -> Result<HandshakedSession, String> {
     let _ = stream.set_nodelay(true);
     configure_windows_tcp_quickack(&stream);
@@ -815,6 +835,49 @@ async fn perform_server_handshake(
         }
     }
 
+    // 4b. Reject unauthorized LAN peers or connections during active ADB scrcpy BEFORE replying Ok.
+    let scrcpy_busy = scrcpy_active
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire));
+    let other_device_busy = peer_guard.as_ref().is_some_and(|g| {
+        if let Ok(st) = g.lock() {
+            let same_uuid = st
+                .device_uuid
+                .as_deref()
+                .is_some_and(|u| u == client_hello.device_uuid);
+            let same_ip = st.peer_ip.is_some_and(|ip| ip == peer.ip());
+            st.session_alive
+                && !same_uuid
+                && !same_ip
+                && !peer.ip().is_loopback()
+                && !qr_authenticated
+        } else {
+            false
+        }
+    });
+    if scrcpy_busy || other_device_busy {
+        let deny = ServerAuthAck {
+            status: HandshakeStatus::ErrUnauthorized,
+            issued_long_term_pair_token: None,
+            max_bitrate_kbps: 0,
+        };
+        if let Ok(deny_frame) = Frame::from_postcard(
+            ChannelId::Handshake,
+            FrameFlags::NONE,
+            MSG_SERVER_AUTH_ACK,
+            0,
+            hs_seq,
+            &deny,
+        ) {
+            let _ = write_frame_enc_async(&mut writer, &deny_frame, &mut tx_cipher).await;
+        }
+        return Err(if scrcpy_busy {
+            "Rejected incoming connection while ADB scrcpy is active".to_string()
+        } else {
+            "Rejected unauthenticated LAN peer while another device is active".to_string()
+        });
+    }
+
     // 5. Reply ServerAuthAck (encrypted when AEAD is active)
     let ack = ServerAuthAck {
         status: HandshakeStatus::Ok,
@@ -865,7 +928,7 @@ async fn handle_client_session(
 ) -> Result<(), String> {
     let hs = tokio::time::timeout(
         Duration::from_secs(5),
-        perform_server_handshake(stream, peer, active_qr_token),
+        perform_server_handshake(stream, peer, active_qr_token, None, None),
     )
     .await
     .map_err(|_| "Handshake timed out".to_string())??;
@@ -945,8 +1008,9 @@ async fn run_handshaked_session(
     );
 
     // Note: `android-core` hardcodes `initial_mode = 0` and sends the real operating mode
-    // via `MSG_SET_OPERATING_MODE_REQ` right after handshake, so only emit AudioOnly/ScreenMirror here.
+    // via `MSG_SET_OPERATING_MODE_REQ` right after handshake; handle CameraAudio/AudioOnly/ScreenMirror explicitly.
     let initial_op_mode = match client_auth.initial_mode {
+        x if x == OperatingMode::CameraAudio as u8 => Some(OperatingMode::CameraAudio),
         x if x == OperatingMode::AudioOnly as u8 => Some(OperatingMode::AudioOnly),
         x if x == OperatingMode::ScreenMirror as u8 => Some(OperatingMode::ScreenMirror),
         _ => None,
@@ -971,13 +1035,16 @@ async fn run_handshaked_session(
     let (tx_reply_tx, mut tx_reply_rx) = mpsc::channel::<TxReply>(64);
 
     // Spawn dedicated video decode worker thread (keeps Tokio I/O workers completely non-blocking).
+    // VideoConfig is delivered via a dedicated overwrite slot checked before every frame so
+    // resolution/codec/rotation switches can never be dropped when the frame queue is full.
+    struct PendingVideoConfig {
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        csd: Vec<u8>,
+    }
     enum DecodeJob {
-        Config {
-            codec: VideoCodec,
-            width: u16,
-            height: u16,
-            csd: Vec<u8>,
-        },
+        WakeConfig,
         Frame {
             au: Bytes,
             pts_us: u64,
@@ -988,6 +1055,10 @@ async fn run_handshaked_session(
         },
     }
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(32);
+    let pending_video_cfg: Arc<Mutex<Option<PendingVideoConfig>>> = Arc::new(Mutex::new(None));
+    let dec_pending_cfg = pending_video_cfg.clone();
+    let decode_cancel = Arc::new(AtomicBool::new(false));
+    let dec_cancel = decode_cancel.clone();
     let drop_until_idr = Arc::new(AtomicBool::new(false));
     let dec_drop_until_idr = drop_until_idr.clone();
     let dec_slot = frame_slot.clone();
@@ -1006,24 +1077,31 @@ async fn run_handshaked_session(
             let mut local_w: u16 = 0;
             let mut local_h: u16 = 0;
             let mut local_csd: Vec<u8> = Vec::new();
-            let mut last_config_at = Instant::now() - Duration::from_secs(10);
+            let mut last_config_at: Option<Instant> = None;
             let mut first_video_reported = false;
             let mut waiting_for_idr = false;
             let mut consecutive_errors: u32 = 0;
             while let Ok(job) = decode_rx.recv() {
-                match job {
-                    DecodeJob::Config { codec, width, height, csd } => {
-                        // Dedup identical twin configs arriving within 250 ms, but ALWAYS reset
-                        // the decoder after mode switches or stream restarts (fixes 0 FPS stale MF decoder!).
-                        if codec == local_codec
-                            && width == local_w
-                            && height == local_h
-                            && csd == local_csd
-                            && last_config_at.elapsed() < Duration::from_millis(250)
-                        {
-                            continue;
-                        }
-                        last_config_at = Instant::now();
+                if dec_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                // Always apply the newest pending VideoConfig before decoding any queued frame.
+                if let Some(cfg) = dec_pending_cfg.lock().ok().and_then(|mut g| g.take()) {
+                    let PendingVideoConfig {
+                        codec,
+                        width,
+                        height,
+                        csd,
+                    } = cfg;
+                    let is_dup = codec == local_codec
+                        && width == local_w
+                        && height == local_h
+                        && csd == local_csd
+                        && last_config_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                    if !is_dup {
+                        last_config_at = Some(Instant::now());
+                        let mut fell_back_to_h264 = false;
                         match try_create_best_decoder(codec, width, height) {
                             Ok(new_dec) => {
                                 local_codec = codec;
@@ -1040,6 +1118,7 @@ async fn run_handshaked_session(
                                     decoder = Box::new(sw);
                                 }
                                 if codec == VideoCodec::Hevc {
+                                    fell_back_to_h264 = true;
                                     let fb = CameraControlCmd::SetStreamFormat {
                                         width,
                                         height,
@@ -1057,20 +1136,29 @@ async fn run_handshaked_session(
                                     ) {
                                         let _ = dec_reply_tx.try_send(TxReply::RawFrame(f));
                                     }
-                                    continue;
                                 }
                             }
                         }
                         decoder.set_frame_pool(dec_slot.pool());
-                        local_csd = csd;
-                        if !local_csd.is_empty() {
-                            decoder.set_csd(&local_csd);
+                        if fell_back_to_h264 {
+                            local_csd.clear();
+                            waiting_for_idr = true;
+                            dec_drop_until_idr.store(true, Ordering::Release);
+                        } else {
+                            local_csd = csd;
+                            if !local_csd.is_empty() {
+                                decoder.set_csd(&local_csd);
+                            }
+                            waiting_for_idr = false;
+                            dec_drop_until_idr.store(false, Ordering::Release);
                         }
                         first_video_reported = false;
-                        waiting_for_idr = false;
-                        dec_drop_until_idr.store(false, Ordering::Release);
                         consecutive_errors = 0;
                     }
+                }
+
+                match job {
+                    DecodeJob::WakeConfig => {}
                     DecodeJob::Frame {
                         au,
                         pts_us,
@@ -1124,16 +1212,60 @@ async fn run_handshaked_session(
                             Err(err) => {
                                 consecutive_errors = consecutive_errors.saturating_add(1);
                                 tracing::warn!(error = %err, consecutive_errors, "Decoder error; requesting keyframe");
-                                if consecutive_errors >= 3
-                                    && local_codec == VideoCodec::H264
-                                    && decoder.backend_name() != "OpenH264 (CPU)"
-                                {
-                                    tracing::warn!("Falling back from Media Foundation to OpenH264 (CPU) for H.264");
-                                    if let Ok(sw) = crate::decoder::OpenH264Decoder::new() {
-                                        decoder = Box::new(sw);
-                                        decoder.set_frame_pool(dec_slot.pool());
-                                        first_video_reported = false;
-                                        consecutive_errors = 0;
+                                decoder.reset();
+                                if consecutive_errors >= 3 {
+                                    if local_codec == VideoCodec::H264
+                                        && decoder.backend_name() != "OpenH264 (CPU)"
+                                    {
+                                        tracing::warn!("Falling back from Media Foundation to OpenH264 (CPU) for H.264");
+                                        if let Ok(sw) = crate::decoder::OpenH264Decoder::new() {
+                                            decoder = Box::new(sw);
+                                            decoder.set_frame_pool(dec_slot.pool());
+                                            first_video_reported = false;
+                                            consecutive_errors = 0;
+                                        }
+                                    } else if local_codec == VideoCodec::Hevc {
+                                        tracing::warn!("Recreating HEVC Media Foundation decoder after repeated errors");
+                                        match try_create_best_decoder(
+                                            VideoCodec::Hevc,
+                                            local_w.max(640),
+                                            local_h.max(360),
+                                        ) {
+                                            Ok(new_dec) => {
+                                                decoder = new_dec;
+                                                decoder.set_frame_pool(dec_slot.pool());
+                                                first_video_reported = false;
+                                                consecutive_errors = 0;
+                                            }
+                                            Err(_) => {
+                                                // Fall back to H.264 and ask phone to switch codec.
+                                                if let Ok(sw) = crate::decoder::OpenH264Decoder::new() {
+                                                    local_codec = VideoCodec::H264;
+                                                    local_csd.clear();
+                                                    decoder = Box::new(sw);
+                                                    decoder.set_frame_pool(dec_slot.pool());
+                                                    first_video_reported = false;
+                                                    consecutive_errors = 0;
+                                                }
+                                                let fb = CameraControlCmd::SetStreamFormat {
+                                                    width: local_w.max(1280),
+                                                    height: local_h.max(720),
+                                                    fps: 30,
+                                                    codec: VideoCodec::H264,
+                                                    bitrate_kbps: 0,
+                                                };
+                                                if let Ok(f) = Frame::from_postcard(
+                                                    ChannelId::Control,
+                                                    FrameFlags::NONE,
+                                                    MSG_CAMERA_CONTROL_CMD,
+                                                    0,
+                                                    0,
+                                                    &fb,
+                                                ) {
+                                                    let _ = dec_reply_tx.try_send(TxReply::RawFrame(f));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 waiting_for_idr = true;
@@ -1152,9 +1284,12 @@ async fn run_handshaked_session(
         .ok();
 
     // Dedicated TX task owning `OwnedWriteHalf` exclusively.
+    let pending_mode_req_id = Arc::new(AtomicU32::new(0));
+    let tx_pending_mode_req_id = pending_mode_req_id.clone();
     let tx_disc = disconnect_flag.clone();
+    let tx_disc_notify = disconnect_notify.clone();
     let tx_dsp_state = dsp_state.clone();
-    let tx_task = tokio::spawn(async move {
+    let mut tx_task = tokio::spawn(async move {
         let mut video_fb_seq = 1u32;
         let mut ctrl_seq = 1u32;
         let mut telemetry_seq = 1u32;
@@ -1169,6 +1304,9 @@ async fn run_handshaked_session(
 
             tokio::select! {
                 biased;
+                _ = tx_disc_notify.notified() => {
+                    break;
+                }
                 _ = clock_sync_tick.tick() => {
                     if tx_dsp_state.is_screen_mirror() {
                         // android-scrcpy-agent answers MSG_PING (not MSG_CLOCK_SYNC_PING), keeping
@@ -1246,15 +1384,16 @@ async fn run_handshaked_session(
                             .await
                         }
                         SessionControlMsg::SetOperatingMode { mode, use_opus } => {
-                            tx_dsp_state.set_audio_only(mode == OperatingMode::AudioOnly);
+                            let req_id = mode_req_id;
+                            mode_req_id = mode_req_id.wrapping_add(1).max(1);
+                            tx_pending_mode_req_id.store(req_id, Ordering::Release);
                             let req = SetOperatingModeReq {
-                                request_id: mode_req_id,
+                                request_id: req_id,
                                 target_mode: mode,
                                 audio_enabled: true,
                                 video_profile: None,
                                 audio_profile: make_audio_profile(use_opus),
                             };
-                            mode_req_id = mode_req_id.wrapping_add(1);
                             send_control_postcard(
                                 &mut writer,
                                 &mut tx_cipher,
@@ -1391,14 +1530,14 @@ async fn run_handshaked_session(
     let mut audio_decode_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 4);
     let mut audio_mono_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 2);
     let mut audio_dsp_buf: Vec<f32> = Vec::with_capacity(RNNOISE_FRAME_SAMPLES * 2);
-    let mut last_meter_notify = Instant::now() - Duration::from_secs(1);
+    let mut last_meter_notify: Option<Instant> = None;
     let mut first_audio_reported = false;
     let mut rx_err: Option<String> = None;
     let mut rx_video_bytes: u64 = 0;
     let mut rx_bitrate_window_start = Instant::now();
     let mut last_rx_video_at: Option<Instant> = None;
     let mut last_rx_video_pts_us: Option<u64> = None;
-    let mut last_activity_notify = Instant::now() - Duration::from_secs(1);
+    let mut last_activity_notify: Option<Instant> = None;
 
     loop {
         if disconnect_flag.load(Ordering::Relaxed) {
@@ -1415,8 +1554,10 @@ async fn run_handshaked_session(
                 read_frame_enc_async(&mut reader, &mut rx_cipher),
             ) => match res {
                 Ok(Ok(f)) => {
-                    if last_activity_notify.elapsed() >= Duration::from_millis(500) {
-                        last_activity_notify = Instant::now();
+                    if last_activity_notify
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        last_activity_notify = Some(Instant::now());
                         let _ = proxy.send_event(AppEvent::SessionActivity);
                     }
                     f
@@ -1481,14 +1622,40 @@ async fn run_handshaked_session(
             (ChannelId::Control, MSG_SET_OPERATING_MODE_ACK) => {
                 match frame.decode_postcard::<SetOperatingModeAck>() {
                     Ok(ack) => {
-                        if ack.ok {
+                        let expected = pending_mode_req_id.load(Ordering::Acquire);
+                        let is_stale = expected != 0
+                            && ack.request_id != 0
+                            && ack.request_id != expected
+                            && expected.wrapping_sub(ack.request_id) < (u32::MAX / 2);
+                        if is_stale {
+                            tracing::debug!(
+                                ack_id = ack.request_id,
+                                expected,
+                                "Ignoring stale SetOperatingModeAck"
+                            );
+                        } else if ack.ok {
                             let is_scr = ack.active_mode == OperatingMode::ScreenMirror;
                             dsp_state.set_audio_only(ack.active_mode == OperatingMode::AudioOnly);
                             dsp_state.set_screen_mirror(is_scr);
                             audio_out.set_screen_mirror_active(is_scr);
                             let _ = proxy.send_event(AppEvent::OperatingModeChanged(ack.active_mode));
+                        } else if ack.error.as_deref() == Some("superseded") {
+                            tracing::debug!(ack_id = ack.request_id, "Older mode request superseded");
                         } else {
-                            tracing::warn!(error = ?ack.error, "Peer rejected operating mode switch");
+                            tracing::warn!(
+                                ack_id = ack.request_id,
+                                active = ?ack.active_mode,
+                                error = ?ack.error,
+                                "Peer rejected operating mode switch; reverting to peer active_mode"
+                            );
+                            let is_scr = ack.active_mode == OperatingMode::ScreenMirror;
+                            dsp_state.set_audio_only(ack.active_mode == OperatingMode::AudioOnly);
+                            dsp_state.set_screen_mirror(is_scr);
+                            audio_out.set_screen_mirror_active(is_scr);
+                            let _ = proxy.send_event(AppEvent::ModeSwitchRejected {
+                                active_mode: ack.active_mode,
+                                error: ack.error,
+                            });
                         }
                     }
                     Err(err) => tracing::warn!(error = %err, "Failed to decode SetOperatingModeAck"),
@@ -1517,6 +1684,7 @@ async fn run_handshaked_session(
                         AudioControlCmd::SetMuted { muted } => {
                             dsp_state.set_muted(muted);
                             audio_dsp.set_config(dsp_state.current());
+                            let _ = proxy.send_event(AppEvent::RemoteMuteChanged(muted));
                         }
                         AudioControlCmd::UpdateDspConfig { config } => {
                             let mut cur = dsp_state.current();
@@ -1621,8 +1789,17 @@ async fn run_handshaked_session(
                                             audio_out.push_screen_audio_mono_unit(mono_samples);
                                         }
                                     } else if af.is_muted() {
+                                        // Pass silence through AudioDspChain so mute ramp fades smoothly
+                                        // and RNNoise internal state drains cleanly without edge clicks.
+                                        let len = mono_samples.len();
                                         audio_dsp_buf.clear();
-                                        audio_dsp_buf.resize(mono_samples.len(), 0.0);
+                                        audio_dsp_buf.resize(len, 0.0);
+                                        let mut zeros = Vec::with_capacity(len);
+                                        zeros.resize(len, 0.0);
+                                        let _ = audio_dsp.process_mono_unit_into(
+                                            &zeros,
+                                            &mut audio_dsp_buf,
+                                        );
                                         audio_meter.reset();
                                         audio_out.push_mono_unit(&audio_dsp_buf);
                                     } else {
@@ -1652,8 +1829,10 @@ async fn run_handshaked_session(
                                             },
                                         );
                                     }
-                                    if last_meter_notify.elapsed() >= Duration::from_millis(33) {
-                                        last_meter_notify = Instant::now();
+                                    if last_meter_notify
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+                                    {
+                                        last_meter_notify = Some(Instant::now());
                                         let _ = proxy.send_event(AppEvent::AudioMeterUpdated);
                                     }
                                 }
@@ -1687,14 +1866,17 @@ async fn run_handshaked_session(
                     sensor_rot_deg: cfg.sensor_rot_deg,
                 });
                 let csd_vec = cfg.csd_bytes.to_vec();
-                // Never block a Tokio worker thread on SyncSender::send; use try_send.
-                let cfg_job = DecodeJob::Config {
-                    codec: cfg.codec,
-                    width: cfg.width,
-                    height: cfg.height,
-                    csd: csd_vec,
-                };
-                if decode_tx.try_send(cfg_job).is_err() {
+                // Always store the latest VideoConfig in the dedicated overwrite slot so
+                // resolution/codec/rotation switches are never dropped even if `decode_tx` is full.
+                if let Ok(mut slot) = pending_video_cfg.lock() {
+                    *slot = Some(PendingVideoConfig {
+                        codec: cfg.codec,
+                        width: cfg.width,
+                        height: cfg.height,
+                        csd: csd_vec,
+                    });
+                }
+                if decode_tx.try_send(DecodeJob::WakeConfig).is_err() {
                     drop_until_idr.store(true, Ordering::Release);
                     let _ = tx_reply_tx.try_send(TxReply::RequestKeyframe(
                         KeyframeReason::DecoderReset,
@@ -1789,14 +1971,29 @@ async fn run_handshaked_session(
         }
     }
 
+    disconnect_flag.store(true, Ordering::Release);
+    disconnect_notify.notify_waiters();
+    decode_cancel.store(true, Ordering::Release);
     let _ = tx_reply_tx.try_send(TxReply::Shutdown);
     drop(decode_tx);
-    let _ = tx_task.await;
+    drop(tx_reply_tx);
+    if tokio::time::timeout(Duration::from_millis(500), &mut tx_task)
+        .await
+        .is_err()
+    {
+        tx_task.abort();
+    }
     if let Some(handle) = decode_thread {
-        let _ = handle.join();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
     }
 
     if active_session_gen.load(Ordering::Acquire) == my_session_gen {
+        dsp_state.set_audio_only(false);
+        dsp_state.set_screen_mirror(false);
+        audio_out.set_screen_mirror_active(false);
         audio_meter.reset();
         audio_out.clear_buffers();
     }
@@ -1865,7 +2062,7 @@ pub fn spawn_network_runtime(
                 let mut active_disconnect = Arc::new(AtomicBool::new(false));
                 let mut active_disconnect_notify = Arc::new(tokio::sync::Notify::new());
                 let active_session_gen = Arc::new(AtomicU64::new(0));
-                let mut active_device_uuid: Option<String> = None;
+                let active_peer_guard = Arc::new(Mutex::new(ActivePeerGuard::default()));
                 let active_qr_token: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
                 let mut active_session_handle: Option<tokio::task::JoinHandle<()>> = None;
                 let scrcpy_active = Arc::new(AtomicBool::new(false));
@@ -1901,13 +2098,24 @@ pub fn spawn_network_runtime(
                                     }
                                 }
                                 NetCommand::DisconnectActive => {
+                                    // Immediately advance generation so any stale EOF/status/scrcpy
+                                    // callback from the old session is suppressed without waiting 260ms.
+                                    active_session_gen.fetch_add(1, Ordering::AcqRel);
+                                    if let Some(flag) = usb_connect_satisfied.take() {
+                                        flag.store(true, Ordering::Release);
+                                    }
                                     let prev_tx = active_ctrl_tx.take();
                                     let prev_disc = active_disconnect.clone();
                                     let prev_notify = active_disconnect_notify.clone();
                                     active_disconnect = Arc::new(AtomicBool::new(false));
                                     active_disconnect_notify = Arc::new(tokio::sync::Notify::new());
-                                    active_device_uuid = None;
+                                    if let Ok(mut g) = active_peer_guard.lock() {
+                                        *g = ActivePeerGuard::default();
+                                    }
                                     scrcpy_active.store(false, Ordering::Release);
+                                    dsp_state.set_audio_only(false);
+                                    dsp_state.set_screen_mirror(false);
+                                    audio_out.set_screen_mirror_active(false);
                                     audio_meter.reset();
                                     audio_out.clear_buffers();
                                     let _ = proxy.send_event(AppEvent::RxBitrateUpdated(0));
@@ -1916,12 +2124,13 @@ pub fn spawn_network_runtime(
                                             SystemControlEvent::RemoteDisconnect,
                                         ));
                                         tokio::spawn(async move {
+                                            let _keep_tx_until_flush = tx;
                                             tokio::time::sleep(Duration::from_millis(260)).await;
-                                            prev_disc.store(true, Ordering::Relaxed);
+                                            prev_disc.store(true, Ordering::Release);
                                             prev_notify.notify_waiters();
                                         });
                                     } else {
-                                        prev_disc.store(true, Ordering::Relaxed);
+                                        prev_disc.store(true, Ordering::Release);
                                         prev_notify.notify_waiters();
                                     }
                                 }
@@ -2061,12 +2270,18 @@ pub fn spawn_network_runtime(
                                     audio_out.set_screen_mirror_active(true);
                                     let _ = proxy.send_event(AppEvent::OperatingModeChanged(OperatingMode::ScreenMirror));
 
+                                    if let Some(flag) = usb_connect_satisfied.take() {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    // Mark scrcpy_active immediately BEFORE launching app_process so stray
+                                    // adb-reverse reconnects during the 1-4s startup window cannot hijack it.
+                                    scrcpy_active.store(true, Ordering::Release);
                                     if let Some(prev_tx) = active_ctrl_tx.take() {
                                         let _ = prev_tx.try_send(SessionControlMsg::ScrcpySystem(
                                             SystemControlEvent::RemoteDisconnect,
                                         ));
                                     }
-                                    active_disconnect.store(true, Ordering::Relaxed);
+                                    active_disconnect.store(true, Ordering::Release);
                                     active_disconnect_notify.notify_waiters();
                                     let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     let disc = Arc::new(AtomicBool::new(false));
@@ -2075,7 +2290,9 @@ pub fn spawn_network_runtime(
                                     active_disconnect_notify = disc_notify.clone();
                                     let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                                     active_ctrl_tx = Some(ctrl_tx);
-                                    active_device_uuid = None;
+                                    if let Ok(mut g) = active_peer_guard.lock() {
+                                        *g = ActivePeerGuard::default();
+                                    }
 
                                     // Run blocking ADB scrcpy connect off the main select! loop so
                                     // Shutdown / DisconnectActive stay instant.
@@ -2178,7 +2395,10 @@ pub fn spawn_network_runtime(
                                     let meter = audio_meter.clone();
                                     let dsp = dsp_state.clone();
                                     let pxy = proxy.clone();
-                                    active_disconnect.store(true, Ordering::Relaxed);
+                                    if let Some(flag) = usb_connect_satisfied.take() {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    active_disconnect.store(true, Ordering::Release);
                                     active_disconnect_notify.notify_waiters();
                                     let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     let disc = Arc::new(AtomicBool::new(false));
@@ -2187,7 +2407,9 @@ pub fn spawn_network_runtime(
                                     active_disconnect_notify = disc_notify.clone();
                                     let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                                     active_ctrl_tx = Some(ctrl_tx);
-                                    active_device_uuid = None;
+                                    if let Ok(mut g) = active_peer_guard.lock() {
+                                        *g = ActivePeerGuard::default();
+                                    }
                                     scrcpy_active.store(false, Ordering::Release);
 
                                     let satisfied = Arc::new(AtomicBool::new(false));
@@ -2195,6 +2417,8 @@ pub fn spawn_network_runtime(
                                     let sess_gen = active_session_gen.clone();
                                     let qr_tok = active_qr_token.clone();
                                     let active_port = current_listen_port.load(Ordering::Acquire);
+                                    let peer_guard_usb = active_peer_guard.clone();
+                                    let disc_poll = disc.clone();
 
                                     active_session_handle = Some(tokio::spawn(async move {
                                         match connect_usb_adb(
@@ -2202,6 +2426,7 @@ pub fn spawn_network_runtime(
                                             active_port,
                                             mode,
                                             satisfied,
+                                            disc_poll,
                                         )
                                         .await
                                         {
@@ -2209,11 +2434,21 @@ pub fn spawn_network_runtime(
                                                 tracing::info!(%serial, "USB ADB auto-started via adb reverse");
                                             }
                                             Ok(UsbConnectOutcome::ForwardStream(stream, serial)) => {
+                                                if disc.load(Ordering::Acquire)
+                                                    || sess_gen.load(Ordering::Acquire) != my_gen
+                                                {
+                                                    return;
+                                                }
                                                 let peer = stream
                                                     .peer_addr()
                                                     .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], DEFAULT_ADB_FORWARD_PORT)));
                                                 let label = format!("USB ADB ({serial})");
                                                 let disc_check = disc.clone();
+                                                let gen_check = sess_gen.clone();
+                                                if let Ok(mut g) = peer_guard_usb.lock() {
+                                                    g.session_alive = true;
+                                                    g.peer_ip = Some(peer.ip());
+                                                }
                                                 let res = handle_client_session(
                                                     stream,
                                                     peer,
@@ -2231,7 +2466,13 @@ pub fn spawn_network_runtime(
                                                     qr_tok,
                                                 )
                                                 .await;
-                                                let was_aborted = disc_check.load(Ordering::Relaxed);
+                                                if gen_check.load(Ordering::Acquire) == my_gen {
+                                                    if let Ok(mut g) = peer_guard_usb.lock() {
+                                                        *g = ActivePeerGuard::default();
+                                                    }
+                                                }
+                                                let was_aborted = disc_check.load(Ordering::Acquire)
+                                                    || gen_check.load(Ordering::Acquire) != my_gen;
                                                 if let Err(err) = res {
                                                     if !was_aborted {
                                                         tracing::warn!(error = %err, "USB ADB session ended");
@@ -2249,6 +2490,11 @@ pub fn spawn_network_runtime(
                                                 }
                                             }
                                             Err(err) => {
+                                                if disc.load(Ordering::Acquire)
+                                                    || sess_gen.load(Ordering::Acquire) != my_gen
+                                                {
+                                                    return;
+                                                }
                                                 tracing::warn!(error = %err, "USB ADB connect failed");
                                                 push_status(
                                                     &pxy,
@@ -2290,6 +2536,7 @@ pub fn spawn_network_runtime(
                                             SocketAddr::from(([127, 0, 0, 1], crate::scrcpy_host::DEFAULT_SCRCPY_FORWARD_PORT))
                                         });
                                         let label = format!("ADB scrcpy ({serial})");
+                                        let gen_check = sess_gen.clone();
                                         let res = handle_client_session(
                                             stream,
                                             peer,
@@ -2307,39 +2554,45 @@ pub fn spawn_network_runtime(
                                             qr_tok,
                                         )
                                         .await;
-                                        scrcpy_flag.store(false, Ordering::Release);
-                                        if !disc_check.load(Ordering::Relaxed) {
-                                            let p = port_for_status.load(Ordering::Acquire);
-                                            push_status(
-                                                &pxy,
-                                                StreamStatusUpdate {
-                                                    state: ConnectionState::Listening,
-                                                    device_name: "None".to_string(),
-                                                    transport: format!("TCP :{p}"),
-                                                    decoder_backend: "OpenH264 (CPU)".to_string(),
-                                                    detail: match res {
-                                                        Ok(()) => "scrcpy closed".to_string(),
-                                                        Err(err) => format!("scrcpy closed: {err}"),
+                                        if gen_check.load(Ordering::Acquire) == my_gen {
+                                            scrcpy_flag.store(false, Ordering::Release);
+                                            if !disc_check.load(Ordering::Acquire) {
+                                                let p = port_for_status.load(Ordering::Acquire);
+                                                push_status(
+                                                    &pxy,
+                                                    StreamStatusUpdate {
+                                                        state: ConnectionState::Listening,
+                                                        device_name: "None".to_string(),
+                                                        transport: format!("TCP :{p}"),
+                                                        decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                        detail: match res {
+                                                            Ok(()) => "scrcpy closed".to_string(),
+                                                            Err(err) => format!("scrcpy closed: {err}"),
+                                                        },
                                                     },
-                                                },
-                                            );
+                                                );
+                                            }
                                         }
                                     }));
                                 }
                                 Err(err) => {
-                                    active_ctrl_tx = None;
-                                    scrcpy_active.store(false, Ordering::Release);
-                                    tracing::warn!(error = %err, "ADB scrcpy launch failed");
-                                    push_status(
-                                        &proxy,
-                                        StreamStatusUpdate {
-                                            state: ConnectionState::Error,
-                                            device_name: "None".to_string(),
-                                            transport: "ADB scrcpy".to_string(),
-                                            decoder_backend: "OpenH264 (CPU)".to_string(),
-                                            detail: err,
-                                        },
-                                    );
+                                    if active_session_gen.load(Ordering::Acquire) == my_gen {
+                                        active_ctrl_tx = None;
+                                        scrcpy_active.store(false, Ordering::Release);
+                                        dsp_state.set_screen_mirror(false);
+                                        audio_out.set_screen_mirror_active(false);
+                                        tracing::warn!(error = %err, "ADB scrcpy launch failed");
+                                        push_status(
+                                            &proxy,
+                                            StreamStatusUpdate {
+                                                state: ConnectionState::Error,
+                                                device_name: "None".to_string(),
+                                                transport: "ADB scrcpy".to_string(),
+                                                decoder_backend: "OpenH264 (CPU)".to_string(),
+                                                detail: err,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2349,15 +2602,24 @@ pub fn spawn_network_runtime(
                                 continue;
                             }
                             // Prevent unauthenticated LAN peers from hijacking an active session
-                            // from a different device UUID.
-                            let same_device = active_device_uuid
-                                .as_deref()
-                                .is_some_and(|u| u == hs.client_hello.device_uuid);
+                            // from a different device UUID / IP.
+                            let (same_device, same_ip) = active_peer_guard
+                                .lock()
+                                .map(|g| {
+                                    (
+                                        g.device_uuid
+                                            .as_deref()
+                                            .is_some_and(|u| u == hs.client_hello.device_uuid),
+                                        g.peer_ip.is_some_and(|ip| ip == hs.peer.ip()),
+                                    )
+                                })
+                                .unwrap_or((false, false));
                             let session_alive = active_ctrl_tx
                                 .as_ref()
                                 .is_some_and(|tx| !tx.is_closed());
                             if session_alive
                                 && !same_device
+                                && !same_ip
                                 && !hs.peer.ip().is_loopback()
                                 && !hs.qr_authenticated
                             {
@@ -2368,10 +2630,10 @@ pub fn spawn_network_runtime(
                                 );
                                 continue;
                             }
-                            if let Some(flag) = &usb_connect_satisfied {
+                            if let Some(flag) = usb_connect_satisfied.take() {
                                 flag.store(true, Ordering::Release);
                             }
-                            active_disconnect.store(true, Ordering::Relaxed);
+                            active_disconnect.store(true, Ordering::Release);
                             active_disconnect_notify.notify_waiters();
                             let my_gen = active_session_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             let disc = Arc::new(AtomicBool::new(false));
@@ -2380,7 +2642,11 @@ pub fn spawn_network_runtime(
                             active_disconnect_notify = disc_notify.clone();
                             let (ctrl_tx, ctrl_rx) = mpsc::channel::<SessionControlMsg>(64);
                             active_ctrl_tx = Some(ctrl_tx);
-                            active_device_uuid = Some(hs.client_hello.device_uuid.clone());
+                            if let Ok(mut g) = active_peer_guard.lock() {
+                                g.session_alive = true;
+                                g.device_uuid = Some(hs.client_hello.device_uuid.clone());
+                                g.peer_ip = Some(hs.peer.ip());
+                            }
                             scrcpy_active.store(false, Ordering::Release);
 
                             let peer = hs.peer;
@@ -2389,13 +2655,14 @@ pub fn spawn_network_runtime(
                             let meter = audio_meter.clone();
                             let dsp = dsp_state.clone();
                             let pxy = proxy.clone();
-                            let transport_lbl = if peer.ip().is_loopback() {
-                                "USB ADB"
-                            } else {
-                                "TCP"
-                            };
+                            let transport_lbl = classify_accepted_transport_label(
+                                peer.ip(),
+                                hs.client_hello.transport_kind,
+                            );
                             let disc_check = disc.clone();
                             let sess_gen = active_session_gen.clone();
+                            let gen_check = active_session_gen.clone();
+                            let peer_guard_tcp = active_peer_guard.clone();
                             let port_for_status = current_listen_port.clone();
                             active_session_handle = Some(tokio::spawn(async move {
                                 let res = run_handshaked_session(
@@ -2413,7 +2680,14 @@ pub fn spawn_network_runtime(
                                     my_gen,
                                 )
                                 .await;
-                                if disc_check.load(Ordering::Relaxed) {
+                                if gen_check.load(Ordering::Acquire) == my_gen {
+                                    if let Ok(mut g) = peer_guard_tcp.lock() {
+                                        *g = ActivePeerGuard::default();
+                                    }
+                                }
+                                if disc_check.load(Ordering::Acquire)
+                                    || gen_check.load(Ordering::Acquire) != my_gen
+                                {
                                     return;
                                 }
                                 let p = port_for_status.load(Ordering::Acquire);
@@ -2462,10 +2736,18 @@ pub fn spawn_network_runtime(
                                     tracing::info!(%peer, "Accepted incoming TCP connection");
                                     let tx_hs = hs_tx.clone();
                                     let qr_tok = active_qr_token.clone();
+                                    let peer_guard_hs = active_peer_guard.clone();
+                                    let scrcpy_hs = scrcpy_active.clone();
                                     tokio::spawn(async move {
                                         match tokio::time::timeout(
                                             Duration::from_secs(5),
-                                            perform_server_handshake(stream, peer, qr_tok),
+                                            perform_server_handshake(
+                                                stream,
+                                                peer,
+                                                qr_tok,
+                                                Some(peer_guard_hs),
+                                                Some(scrcpy_hs),
+                                            ),
                                         )
                                         .await
                                         {
@@ -2748,6 +3030,7 @@ pub async fn connect_usb_adb(
     listen_port: u16,
     mode: OperatingMode,
     reverse_satisfied: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<UsbConnectOutcome, String> {
     let adb_path = resolve_adb_path();
     let adb_clone = adb_path.clone();
@@ -2878,6 +3161,9 @@ pub async fn connect_usb_adb(
 
     let addr = SocketAddr::from(([127, 0, 0, 1], local_port));
     for attempt in 0..30 {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("USB ADB connect cancelled".to_string());
+        }
         if reverse_satisfied.load(Ordering::Acquire) {
             return Ok(UsbConnectOutcome::ReverseAccepted(serial));
         }
@@ -2892,6 +3178,9 @@ pub async fn connect_usb_adb(
                 return Ok(UsbConnectOutcome::ForwardStream(stream, serial));
             }
             drop(stream);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("USB ADB connect cancelled".to_string());
         }
         if reverse_satisfied.load(Ordering::Acquire) {
             return Ok(UsbConnectOutcome::ReverseAccepted(serial));
@@ -3117,7 +3406,7 @@ fn run_loopback_sender_blocking(addr: SocketAddr, stop_flag: &AtomicBool) -> Res
     let mut telemetry_seq = 1u32;
     let mut frame_idx = 0u64;
     let mut config_sent = false;
-    let mut last_health_sent = Instant::now() - Duration::from_secs(2);
+    let mut last_health_sent: Option<Instant> = None;
 
     // Optional background reader on cloned socket to answer ClockSyncPing with ClockSyncPong.
     let (pong_tx, pong_rx) = std::sync::mpsc::channel::<ClockSyncPing>();
@@ -3178,8 +3467,8 @@ fn run_loopback_sender_blocking(addr: SocketAddr, stop_flag: &AtomicBool) -> Res
         }
 
         // Send realistic periodic DeviceHealthReport once per second.
-        if last_health_sent.elapsed() >= Duration::from_secs(1) {
-            last_health_sent = Instant::now();
+        if last_health_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            last_health_sent = Some(Instant::now());
             let health = DeviceHealthReport {
                 battery_percent: 82,
                 charging_state: 1,
@@ -3438,4 +3727,52 @@ fn run_audio_loopback_sender_blocking(
     }
 
     Ok(())
+}
+
+pub(crate) fn classify_accepted_transport_label(
+    peer_ip: IpAddr,
+    transport_kind: TransportKind,
+) -> &'static str {
+    if transport_kind == TransportKind::LoopbackTest {
+        "Loopback"
+    } else if peer_ip.is_loopback() {
+        "USB ADB"
+    } else {
+        "TCP"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn classify_accepted_transport_label_distinguishes_loopback_usb_and_wifi() {
+        let lo4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+
+        assert_eq!(
+            classify_accepted_transport_label(lo4, TransportKind::LoopbackTest),
+            "Loopback"
+        );
+        assert_eq!(
+            classify_accepted_transport_label(lo6, TransportKind::LoopbackTest),
+            "Loopback"
+        );
+        assert_eq!(
+            classify_accepted_transport_label(lo4, TransportKind::UsbAdb),
+            "USB ADB"
+        );
+        // adb reverse uses WifiTcp over 127.0.0.1 and must still be treated as USB ADB.
+        assert_eq!(
+            classify_accepted_transport_label(lo4, TransportKind::WifiTcp),
+            "USB ADB"
+        );
+        assert_eq!(
+            classify_accepted_transport_label(lan, TransportKind::WifiTcp),
+            "TCP"
+        );
+    }
 }

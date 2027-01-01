@@ -107,6 +107,9 @@ pub trait VideoDecoder: Send {
     /// Attach a shared reusable `FramePool` to avoid per-frame `Vec<u8>` allocations.
     fn set_frame_pool(&mut self, _pool: FramePool) {}
 
+    /// Flush internal decoder buffers after a stream/bitstream error without discarding CSD.
+    fn reset(&mut self) {}
+
     /// Decode a single Annex-B Access Unit.
     fn decode(
         &mut self,
@@ -195,6 +198,10 @@ impl VideoDecoder for OpenH264Decoder {
         self.frame_pool = pool;
     }
 
+    fn reset(&mut self) {
+        self.csd_primed = false;
+    }
+
     fn decode(
         &mut self,
         au: &[u8],
@@ -265,10 +272,10 @@ pub fn probe_mf_decoder(codec: VideoCodec) -> Result<String, String> {
     use core::ptr::null_mut;
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MF_VERSION,
+        IMFActivate, IMFTransform, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_REGISTER_TYPE_INFO, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -296,12 +303,8 @@ pub fn probe_mf_decoder(codec: VideoCodec) -> Result<String, String> {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
-        let flags = MFT_ENUM_FLAG(
-            MFT_ENUM_FLAG_SYNCMFT.0
-                | MFT_ENUM_FLAG_ASYNCMFT.0
-                | MFT_ENUM_FLAG_HARDWARE.0
-                | MFT_ENUM_FLAG_SORTANDFILTER.0,
-        );
+        // Match `MfVideoDecoder::new`: only advertise synchronous activatable decoder MFTs.
+        let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
 
         let mut activates: *mut Option<IMFActivate> = null_mut();
         let mut count: u32 = 0;
@@ -315,9 +318,18 @@ pub fn probe_mf_decoder(codec: VideoCodec) -> Result<String, String> {
             &mut count,
         );
 
+        let mut activatable: u32 = 0;
         if !activates.is_null() {
             for idx in 0..count as usize {
-                let _ = activates.add(idx).read();
+                if let Some(act) = activates.add(idx).read() {
+                    if activatable == 0 {
+                        if let Ok(transform) = act.ActivateObject::<IMFTransform>() {
+                            drop(transform);
+                            let _ = act.ShutdownObject();
+                            activatable += 1;
+                        }
+                    }
+                }
             }
             CoTaskMemFree(Some(activates as *const c_void));
         }
@@ -328,8 +340,10 @@ pub fn probe_mf_decoder(codec: VideoCodec) -> Result<String, String> {
         }
 
         enum_res.map_err(|e| format!("MFTEnumEx {codec:?} failed: {e}"))?;
-        if count == 0 {
-            return Err(format!("No Media Foundation {codec:?} decoder MFT registered"));
+        if count == 0 || activatable == 0 {
+            return Err(format!(
+                "No activatable synchronous Media Foundation {codec:?} decoder MFT registered"
+            ));
         }
         Ok(format!("{count} Media Foundation {codec:?} MFT(s) detected"))
     }
@@ -840,9 +854,17 @@ impl MfVideoDecoder {
         let uv_w = vw / 2;
         let uv_h = vh / 2;
         let uv_stride = (src_stride / 2).max(1);
-        let u_base = src_h.saturating_mul(src_stride);
-        let v_base = u_base.saturating_add((src_h / 2).saturating_mul(uv_stride));
-        if max_len < v_base + (vy / 2 + uv_h).saturating_mul(uv_stride) {
+        if src_ptr.is_null()
+            || src_stride < vx.saturating_add(vw)
+            || src_h < vy.saturating_add(vh)
+            || uv_stride < (vx / 2).saturating_add(uv_w)
+        {
+            return None;
+        }
+        let u_base = src_h.checked_mul(src_stride)?;
+        let v_base = u_base.checked_add((src_h / 2).checked_mul(uv_stride)?)?;
+        let v_end = v_base.checked_add((vy / 2 + uv_h).checked_mul(uv_stride)?)?;
+        if max_len < v_end {
             return None;
         }
 
@@ -910,6 +932,12 @@ impl MfVideoDecoder {
         use windows::Win32::Media::MediaFoundation::{IMF2DBuffer, IMFDXGIBuffer};
 
         unsafe {
+            let sample_pts_us = sample
+                .GetSampleTime()
+                .ok()
+                .filter(|&t| t >= 0)
+                .map(|t| (t as u64) / 10)
+                .unwrap_or(pts_us);
             let buf = sample
                 .ConvertToContiguousBuffer()
                 .or_else(|_| sample.GetBufferByIndex(0))
@@ -969,7 +997,7 @@ impl MfVideoDecoder {
                                 stride,
                                 h,
                                 max_len,
-                                pts_us,
+                                sample_pts_us,
                                 is_keyframe,
                             );
                             ctx.Unmap(staging, 0);
@@ -991,9 +1019,9 @@ impl MfVideoDecoder {
                         let src_h = self.out_h as usize;
                         let max_len = stride.saturating_mul(src_h).saturating_mul(3) / 2;
                         let res = if self.is_nv12 {
-                            self.copy_nv12_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
+                            self.copy_nv12_from_raw(ptr, stride, src_h, max_len, sample_pts_us, is_keyframe)
                         } else {
-                            self.copy_i420_from_raw(ptr, stride, src_h, max_len, pts_us, is_keyframe)
+                            self.copy_i420_from_raw(ptr, stride, src_h, max_len, sample_pts_us, is_keyframe)
                         };
                         let _ = buf2d.Unlock2D();
                         return Ok(res);
@@ -1011,9 +1039,9 @@ impl MfVideoDecoder {
             let stride = self.out_stride as usize;
             let src_h = self.out_h as usize;
             let res = if self.is_nv12 {
-                self.copy_nv12_from_raw(ptr, stride, src_h, cur_len as usize, pts_us, is_keyframe)
+                self.copy_nv12_from_raw(ptr, stride, src_h, cur_len as usize, sample_pts_us, is_keyframe)
             } else {
-                self.copy_i420_from_raw(ptr, stride, src_h, cur_len as usize, pts_us, is_keyframe)
+                self.copy_i420_from_raw(ptr, stride, src_h, cur_len as usize, sample_pts_us, is_keyframe)
             };
             let _ = buf.Unlock();
             Ok(res)
@@ -1093,6 +1121,23 @@ impl VideoDecoder for MfVideoDecoder {
 
     fn set_frame_pool(&mut self, pool: FramePool) {
         self.frame_pool = pool;
+    }
+
+    fn reset(&mut self) {
+        use windows::Win32::Media::MediaFoundation::{
+            MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        };
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+        self.csd_primed = false;
     }
 
     fn decode(
@@ -1265,5 +1310,95 @@ mod tests {
             pool.recycle(DecodedFrame::empty());
         }
         assert_eq!(pool.len(), FRAME_POOL_CAPACITY);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mf_h264_decoder_reset_and_pts_roundtrip() {
+        use openh264::encoder::{
+            BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
+            SpsPpsStrategy, UsageType, VuiConfig,
+        };
+        use openh264::formats::YUVBuffer;
+
+        let (w, h) = (320usize, 240usize);
+        let api = OpenH264API::from_source();
+        let cfg = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(800_000))
+            .max_frame_rate(FrameRate::from_hz(30.0))
+            .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(UsageType::CameraVideoRealTime)
+            .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(30))
+            .skip_frames(false)
+            .vui(VuiConfig::bt709());
+        let mut enc = Encoder::with_api_config(api, cfg).expect("openh264 enc");
+
+        let make_yuv = |luma: u8| {
+            let mut data = vec![luma; w * h];
+            data.extend(std::iter::repeat_n(128u8, w * h / 2));
+            YUVBuffer::from_vec(data, w, h)
+        };
+
+        let mut dec = MfVideoDecoder::new(VideoCodec::H264, w as u16, h as u16)
+            .expect("MfVideoDecoder H.264 init");
+
+        // Feed IDR + P frames with monotonically increasing pts_us.
+        let bs1 = enc.encode(&make_yuv(64)).expect("encode IDR 1");
+        let au1 = bs1.to_vec();
+        let bs2 = enc.encode(&make_yuv(96)).expect("encode P 1");
+        let au2 = bs2.to_vec();
+
+        let mut seen_pts = Vec::new();
+        for (au, pts, is_idr) in [(&au1, 100_000u64, true), (&au2, 133_333u64, false)] {
+            if let Some(f) = dec.decode(au, pts, is_idr).expect("decode phase 1") {
+                assert_eq!(f.width, w as u32);
+                assert_eq!(f.height, h as u32);
+                seen_pts.push(f.pts_us);
+            }
+        }
+        // Flush any buffered frame by feeding a couple more P frames if D3D11VA holds 1 frame.
+        if seen_pts.is_empty() {
+            for idx in 2..6u64 {
+                let bs = enc.encode(&make_yuv((96 + idx * 10) as u8)).expect("encode P extra");
+                if let Some(f) = dec
+                    .decode(&bs.to_vec(), 100_000 + idx * 33_333, false)
+                    .expect("decode extra")
+                {
+                    assert_eq!(f.width, w as u32);
+                    assert_eq!(f.height, h as u32);
+                    seen_pts.push(f.pts_us);
+                    break;
+                }
+            }
+        }
+        assert!(!seen_pts.is_empty(), "expected at least one decoded frame before reset");
+        assert!(seen_pts.iter().all(|&p| p >= 100_000));
+
+        // Reset decoder and feed a brand-new IDR with a distinct pts_us range.
+        dec.reset();
+        enc.force_intra_frame();
+        let bs_after = enc.encode(&make_yuv(180)).expect("encode IDR 2");
+        let au_after = bs_after.to_vec();
+        let mut after_frame = dec
+            .decode(&au_after, 900_000, true)
+            .expect("decode IDR 2 after reset");
+        for idx in 1..6u64 {
+            if after_frame.is_some() {
+                break;
+            }
+            let bs = enc.encode(&make_yuv(180)).expect("encode P after reset");
+            after_frame = dec
+                .decode(&bs.to_vec(), 900_000 + idx * 33_333, false)
+                .expect("decode P after reset");
+        }
+        let f2 = after_frame.expect("expected decoded frame after reset()");
+        assert_eq!(f2.width, w as u32);
+        assert_eq!(f2.height, h as u32);
+        assert!(
+            f2.pts_us >= 900_000,
+            "post-reset frame must carry new PTS, got {}",
+            f2.pts_us
+        );
     }
 }

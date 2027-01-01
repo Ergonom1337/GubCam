@@ -54,6 +54,7 @@ class AudioMicStreamer(
     initialMuted: Boolean = false,
     private val onStats: (AudioStats) -> Unit = {},
     private val onError: (String) -> Unit = {},
+    private val onStopped: (() -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private val configDirty = AtomicBoolean(true)
@@ -140,8 +141,11 @@ class AudioMicStreamer(
 
         var record = openBestAudioRecord(requestedSource.get())
         if (record == null) {
+            val wasRunning = running.getAndSet(false)
             onError("Failed to initialize AudioRecord at ${SAMPLE_RATE_HZ} Hz")
-            running.set(false)
+            if (wasRunning) {
+                onStopped?.invoke()
+            }
             return
         }
         activeRecord = record
@@ -151,14 +155,18 @@ class AudioMicStreamer(
             return
         }
 
+        var fatalExit = false
         try {
             record.startRecording()
         } catch (t: Throwable) {
             Log.e(TAG, "AudioRecord.startRecording failed", t)
+            val wasRunning = running.getAndSet(false)
             onError(t.message ?: "Failed to start microphone capture")
             releaseRecord(record)
             activeRecord = null
-            running.set(false)
+            if (wasRunning) {
+                onStopped?.invoke()
+            }
             return
         }
 
@@ -173,25 +181,35 @@ class AudioMicStreamer(
             while (running.get()) {
                 if (sourceDirty.compareAndSet(true, false)) {
                     val desired = requestedSource.get()
-                    val replacement = openBestAudioRecord(desired)
+                    val prevSource = AndroidMicSourceOption.entries.firstOrNull {
+                        it.label == activeSourceLabel
+                    } ?: desired
+                    // Always stop & release the previous AudioRecord BEFORE opening the new one
+                    // so OEM audio HALs that disallow concurrent capture never fail switching.
+                    try {
+                        record?.stop()
+                    } catch (_: Throwable) {
+                    }
+                    releaseRecord(record)
+                    record = null
+                    activeRecord = null
+                    partialFilled = 0
+                    val replacement = openBestAudioRecord(desired) ?: openBestAudioRecord(prevSource)
                     if (replacement != null) {
-                        try {
-                            record?.stop()
-                        } catch (_: Throwable) {
-                        }
-                        releaseRecord(record)
                         record = replacement
                         activeRecord = replacement
-                        partialFilled = 0
                         try {
                             replacement.startRecording()
                         } catch (t: Throwable) {
                             Log.e(TAG, "Failed starting switched AudioRecord", t)
                             onError(t.message ?: "Failed to switch microphone source")
+                            fatalExit = running.getAndSet(false)
                             break
                         }
                     } else {
                         onError("Microphone source ${desired.label} unavailable")
+                        fatalExit = running.getAndSet(false)
+                        break
                     }
                 }
 
@@ -225,6 +243,7 @@ class AudioMicStreamer(
                         Log.w(TAG, "AudioRecord.read error code: $n")
                         if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
                             onError("Microphone capture interrupted (code $n)")
+                            fatalExit = running.getAndSet(false)
                             break
                         }
                         continue
@@ -246,6 +265,7 @@ class AudioMicStreamer(
                         Log.w(TAG, "AudioRecord.read error code: $n")
                         if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
                             onError("Microphone capture interrupted (code $n)")
+                            fatalExit = running.getAndSet(false)
                             break
                         }
                         continue
@@ -330,6 +350,9 @@ class AudioMicStreamer(
                     activeSourceLabel = activeSourceLabel,
                 ),
             )
+            if (fatalExit) {
+                onStopped?.invoke()
+            }
         }
     }
 

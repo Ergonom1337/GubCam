@@ -59,15 +59,37 @@ class CameraVideoStreamer(
     private val onPreviewBufferSizeChanged: ((Int, Int) -> Unit)? = null,
     private val onStateChanged: ((cameraId: String, w: Int, h: Int, fps: Int, hevc: Boolean, bitrateKbps: Int, rotDeg: Int, mirrorX: Boolean, mirrorY: Boolean, zoom: Float, torch: Boolean, sensorRotDeg: Int, isFront: Boolean, privacyShield: Boolean) -> Unit)? = null,
 ) {
+    private class ActiveEncoder(
+        val codec: MediaCodec,
+        val surface: Surface,
+    ) {
+        val releaseDeferred = AtomicBoolean(false)
+        val drainExited = AtomicBoolean(false)
+        val releaseClaimed = AtomicBoolean(false)
+
+        fun releaseOnce() {
+            if (releaseClaimed.compareAndSet(false, true)) {
+                try { codec.stop() } catch (_: Throwable) {}
+                try { codec.release() } catch (_: Throwable) {}
+                try { surface.release() } catch (_: Throwable) {}
+            }
+        }
+    }
+
     private val running = AtomicBoolean(false)
     private val encodingActive = AtomicBoolean(false)
     private val pausedForQr = AtomicBoolean(false)
     private val cameraOpenGen = AtomicInteger(0)
+    private val captureSessionGen = AtomicInteger(0)
+    private val lifecycleLock = Any()
+    @Volatile
     private var cameraOpening: Boolean = false
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
+    @Volatile
     private var drainThread: Thread? = null
+    @Volatile
     private var txThread: Thread? = null
 
     private class TxPacket(
@@ -96,7 +118,9 @@ class CameraVideoStreamer(
 
     private var cameraManager: CameraManager? = null
     private val lensMap = LinkedHashMap<String, String>()
+    @Volatile
     private var cameraDevice: CameraDevice? = null
+    @Volatile
     private var captureSession: CameraCaptureSession? = null
     private var currentRequestBuilder: CaptureRequest.Builder? = null
     private var activeCharacteristics: CameraCharacteristics? = null
@@ -104,7 +128,11 @@ class CameraVideoStreamer(
     var activeCameraId: String? = initialCameraId
         private set
     private var activeFpsRange: Range<Int>? = null
+    @Volatile
+    private var activeEncoder: ActiveEncoder? = null
+    @Volatile
     private var mediaCodec: MediaCodec? = null
+    @Volatile
     private var encoderSurface: Surface? = null
     @Volatile
     private var previewSurface: Surface? = null
@@ -350,28 +378,34 @@ class CameraVideoStreamer(
                     throw primaryErr
                 }
             }
-            // Re-check running state after encoder creation so stop() racing with start() never leaks MediaCodec.
-            if (!running.get()) {
-                try { started.codec.stop() } catch (_: Throwable) {}
-                try { started.codec.release() } catch (_: Throwable) {}
-                try { started.surface.release() } catch (_: Throwable) {}
+            // Re-check running state inside lifecycleLock so stop() racing with start() never leaks MediaCodec.
+            val holder = ActiveEncoder(started.codec, started.surface)
+            val accepted = synchronized(lifecycleLock) {
+                if (!running.get()) {
+                    false
+                } else {
+                    activeEncoder = holder
+                    mediaCodec = started.codec
+                    encoderSurface = started.surface
+                    useHevc = started.isHevc
+                    width = started.width
+                    height = started.height
+                    encodingActive.set(true)
+                    txConfigInvalidated.set(false)
+                    txDropUntilIdr.set(false)
+                    drainPendingTxQueue()
+                    txThread = Thread({ netTxLoop(holder) }, "gubcam-net-tx").apply {
+                        start()
+                    }
+                    drainThread = Thread({ drainEncoderLoop(holder) }, "gubcam-encoder-tx").apply {
+                        start()
+                    }
+                    true
+                }
+            }
+            if (!accepted) {
+                holder.releaseOnce()
                 return
-            }
-            mediaCodec = started.codec
-            encoderSurface = started.surface
-            useHevc = started.isHevc
-            width = started.width
-            height = started.height
-            encodingActive.set(true)
-            txConfigInvalidated.set(false)
-            txDropUntilIdr.set(false)
-            drainPendingTxQueue()
-
-            txThread = Thread({ netTxLoop() }, "gubcam-net-tx").apply {
-                start()
-            }
-            drainThread = Thread({ drainEncoderLoop(started.codec) }, "gubcam-encoder-tx").apply {
-                start()
             }
 
             val mgr = cameraManager ?: return
@@ -382,7 +416,7 @@ class CameraVideoStreamer(
             } else if (openCameraIfClosed && !cameraOpening && !pausedForQr.get()) {
                 openCameraById(mgr, id)
             }
-            if (emitSync) {
+            if (emitSync || started.isHevc != useHevc) {
                 emitStateSync()
             }
         } catch (t: Throwable) {
@@ -475,13 +509,20 @@ class CameraVideoStreamer(
                 realId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
-                        cameraOpening = false
-                        if (!running.get() || pausedForQr.get() || cameraOpenGen.get() != gen) {
-                            device.close()
+                        val accepted = synchronized(lifecycleLock) {
+                            cameraOpening = false
+                            if (!running.get() || pausedForQr.get() || cameraOpenGen.get() != gen) {
+                                false
+                            } else {
+                                retryAttempts = 0
+                                cameraDevice = device
+                                true
+                            }
+                        }
+                        if (!accepted) {
+                            try { device.close() } catch (_: Throwable) {}
                             return
                         }
-                        retryAttempts = 0
-                        cameraDevice = device
                         GubCamLogger.i(TAG, "Camera opened id=$realId")
                         startCaptureSession(device, gen)
                     }
@@ -491,26 +532,30 @@ class CameraVideoStreamer(
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
-                        cameraOpening = false
-                        GubCamLogger.w(TAG, "Camera disconnected id=$realId — scheduling recovery")
-                        device.close()
-                        if (cameraDevice === device) {
-                            cameraDevice = null
-                            captureSession = null
+                        synchronized(lifecycleLock) {
+                            cameraOpening = false
+                            if (cameraDevice === device) {
+                                cameraDevice = null
+                                captureSession = null
+                            }
                         }
+                        GubCamLogger.w(TAG, "Camera disconnected id=$realId — scheduling recovery")
+                        try { device.close() } catch (_: Throwable) {}
                         if (running.get() && !pausedForQr.get() && cameraOpenGen.get() == gen) {
                             scheduleReopen(delayMs = 500L)
                         }
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
-                        cameraOpening = false
-                        GubCamLogger.e(TAG, "CameraDevice onError(id=$realId, error=$error, retry=$retryAttempts)")
-                        device.close()
-                        if (cameraDevice === device) {
-                            cameraDevice = null
-                            captureSession = null
+                        synchronized(lifecycleLock) {
+                            cameraOpening = false
+                            if (cameraDevice === device) {
+                                cameraDevice = null
+                                captureSession = null
+                            }
                         }
+                        GubCamLogger.e(TAG, "CameraDevice onError(id=$realId, error=$error, retry=$retryAttempts)")
+                        try { device.close() } catch (_: Throwable) {}
                         if (running.get() && !pausedForQr.get() && cameraOpenGen.get() == gen) {
                             val isBusyError = error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
                                 error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE
@@ -598,7 +643,12 @@ class CameraVideoStreamer(
         if (emitSync) emitStateSync()
     }
 
-    fun setTapToFocus(normX: Float, normY: Float, lockAeAf: Boolean) {
+    fun setTapToFocus(
+        normX: Float,
+        normY: Float,
+        lockAeAf: Boolean,
+        isRemoteCanonical: Boolean = false,
+    ) {
         if (!running.get()) return
         cameraHandler?.post {
             val chars = activeCharacteristics ?: return@post
@@ -607,18 +657,23 @@ class CameraVideoStreamer(
             try {
                 var u = normX.coerceIn(0f, 1f)
                 var v = normY.coerceIn(0f, 1f)
-                // Inverse-transform UI coordinates through user rotation, mirror, and sensor rotation.
-                val urot = ((userRotDeg % 360) + 360) % 360 / 90
-                val t1 = when (urot) {
-                    1 -> v to (1f - u)
-                    2 -> (1f - u) to (1f - v)
-                    3 -> (1f - v) to u
-                    else -> u to v
+                if (!isRemoteCanonical) {
+                    // Local phone preview tap: exact inverse order matching WGSL fs_main Steps 1..4
+                    // (mirror -> undo user rotation -> undo front-camera mirror).
+                    if (mirrorX) u = 1f - u
+                    if (mirrorY) v = 1f - v
+                    val urot = ((userRotDeg % 360) + 360) % 360 / 90
+                    val t1 = when (urot) {
+                        1 -> v to (1f - u)
+                        2 -> (1f - u) to (1f - v)
+                        3 -> (1f - v) to u
+                        else -> u to v
+                    }
+                    u = t1.first
+                    v = t1.second
+                    if (isFrontCamera) u = 1f - u
                 }
-                u = t1.first
-                v = t1.second
-                if (isFrontCamera != mirrorX) u = 1f - u
-                if (mirrorY) v = 1f - v
+                // Step 5: undo sensor rotation to map into SENSOR_INFO_ACTIVE_ARRAY_SIZE.
                 val srot = ((sensorRotDeg % 360) + 360) % 360 / 90
                 val t2 = when (srot) {
                     1 -> v to (1f - u)
@@ -798,24 +853,43 @@ class CameraVideoStreamer(
     }
 
     private fun closeSessionOnly() {
+        val session = synchronized(lifecycleLock) {
+            captureSessionGen.incrementAndGet()
+            val s = captureSession
+            captureSession = null
+            currentRequestBuilder = null
+            s
+        }
         try {
-            captureSession?.stopRepeating()
+            session?.stopRepeating()
         } catch (_: Throwable) {}
         try {
-            captureSession?.close()
+            session?.close()
         } catch (_: Throwable) {}
-        captureSession = null
-        currentRequestBuilder = null
     }
 
     private fun closeCameraOnly() {
-        cameraOpening = false
-        cameraOpenGen.incrementAndGet()
-        closeSessionOnly()
+        val session: CameraCaptureSession?
+        val dev: CameraDevice?
+        synchronized(lifecycleLock) {
+            cameraOpening = false
+            cameraOpenGen.incrementAndGet()
+            captureSessionGen.incrementAndGet()
+            session = captureSession
+            captureSession = null
+            currentRequestBuilder = null
+            dev = cameraDevice
+            cameraDevice = null
+        }
         try {
-            cameraDevice?.close()
+            session?.stopRepeating()
         } catch (_: Throwable) {}
-        cameraDevice = null
+        try {
+            session?.close()
+        } catch (_: Throwable) {}
+        try {
+            dev?.close()
+        } catch (_: Throwable) {}
     }
 
     private fun drainPendingTxQueue(countAsDropped: Boolean = false): Int {
@@ -833,43 +907,48 @@ class CameraVideoStreamer(
     }
 
     private fun releaseCodecOnly() {
-        val t = drainThread
-        drainThread = null
-        val tx = txThread
-        txThread = null
-        val codecRef = mediaCodec
-        val surfRef = encoderSurface
-        mediaCodec = null
-        encoderSurface = null
+        val t: Thread?
+        val tx: Thread?
+        val holder: ActiveEncoder?
+        synchronized(lifecycleLock) {
+            t = drainThread
+            drainThread = null
+            tx = txThread
+            txThread = null
+            holder = activeEncoder
+            activeEncoder = null
+            mediaCodec = null
+            encoderSurface = null
+        }
         try {
-            codecRef?.signalEndOfInputStream()
+            holder?.codec?.signalEndOfInputStream()
         } catch (_: Throwable) {}
-        try {
-            t?.join(1500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        if (t != null && t !== Thread.currentThread()) {
+            try {
+                t.join(1500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
         drainPendingTxQueue()
         tx?.interrupt()
-        try {
-            tx?.join(500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        if (tx != null && tx !== Thread.currentThread()) {
+            try {
+                tx.join(500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
-        // Never release MediaCodec while drainEncoderLoop may still hold a native ByteBuffer slice.
-        if (t?.isAlive == true) {
-            Log.w(TAG, "drainThread still alive during releaseCodecOnly; deferring codec release")
-            return
+        // Dekker handover with drainEncoderLoop.finally: never release MediaCodec while
+        // drainEncoderLoop may hold a native ByteBuffer slice, yet never leak it on timeout.
+        if (holder != null) {
+            holder.releaseDeferred.set(true)
+            if (holder.drainExited.get() || t == null || !t.isAlive) {
+                holder.releaseOnce()
+            } else {
+                Log.w(TAG, "drainThread still alive during releaseCodecOnly; handing codec release to drainThread.finally")
+            }
         }
-        try {
-            codecRef?.stop()
-        } catch (_: Throwable) {}
-        try {
-            codecRef?.release()
-        } catch (_: Throwable) {}
-        try {
-            surfRef?.release()
-        } catch (_: Throwable) {}
     }
 
     private fun applyZoom(builder: CaptureRequest.Builder, chars: CameraCharacteristics, ratio: Float) {
@@ -910,12 +989,20 @@ class CameraVideoStreamer(
         closeCameraOnly()
         releaseCodecOnly()
 
-        cameraThread?.quitSafely()
+        val ct = cameraThread
         cameraThread = null
         cameraHandler = null
+        ct?.quitSafely()
+        if (ct != null && ct !== Thread.currentThread()) {
+            try { ct.join(400L) } catch (_: Throwable) {}
+        }
+        // Final safety sweep in case cameraThread finished an in-flight open/encode callback right before exiting.
+        closeCameraOnly()
+        releaseCodecOnly()
         activeCharacteristics = null
         activeFpsRange = null
         currentRequestBuilder = null
+        currentTorchEnabled = false
         cameraManager = null
         lensMap.clear()
         cachedCsd = null
@@ -1105,10 +1192,12 @@ class CameraVideoStreamer(
 
     @Suppress("DEPRECATION")
     private fun startCaptureSession(device: CameraDevice, gen: Int, forceFpsOverride: Int? = null) {
+        if (!running.get() || pausedForQr.get() || cameraOpenGen.get() != gen || cameraDevice !== device) return
         val targets = mutableListOf<Surface>()
         encoderSurface?.takeIf { it.isValid && encodingActive.get() }?.let { targets.add(it) }
         previewSurface?.takeIf { it.isValid }?.let { targets.add(it) }
         if (targets.isEmpty()) return
+        val sessionGen = captureSessionGen.incrementAndGet()
 
         val reqFps = forceFpsOverride ?: fps
         val chars = activeCharacteristics
@@ -1193,7 +1282,8 @@ class CameraVideoStreamer(
                     timestamp: Long,
                     frameNumber: Long,
                 ) {
-                    if (firstFrameLatched.compareAndSet(false, true) && cameraOpenGen.get() == gen) {
+                    if (cameraOpenGen.get() != gen || captureSessionGen.get() != sessionGen) return
+                    if (firstFrameLatched.compareAndSet(false, true)) {
                         activeFrameSensorRotDeg = sessionSensorRot
                         activeFrameIsFront = sessionIsFront
                         diagCamLastTsNs.set(timestamp)
@@ -1218,7 +1308,8 @@ class CameraVideoStreamer(
                     request: android.hardware.camera2.CaptureRequest,
                     result: android.hardware.camera2.TotalCaptureResult,
                 ) {
-                    if (firstFrameSynced.compareAndSet(false, true) && cameraOpenGen.get() == gen) {
+                    if (cameraOpenGen.get() != gen || captureSessionGen.get() != sessionGen) return
+                    if (firstFrameSynced.compareAndSet(false, true)) {
                         activeFrameSensorRotDeg = sessionSensorRot
                         activeFrameIsFront = sessionIsFront
                         emitStateSync()
@@ -1228,11 +1319,21 @@ class CameraVideoStreamer(
 
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (!running.get() || pausedForQr.get() || cameraOpenGen.get() != gen) {
-                        session.close()
+                    val accepted = synchronized(lifecycleLock) {
+                        if (!running.get() || pausedForQr.get() ||
+                            cameraOpenGen.get() != gen || captureSessionGen.get() != sessionGen ||
+                            cameraDevice !== device
+                        ) {
+                            false
+                        } else {
+                            captureSession = session
+                            true
+                        }
+                    }
+                    if (!accepted) {
+                        try { session.close() } catch (_: Throwable) {}
                         return
                     }
-                    captureSession = session
                     try {
                         session.setRepeatingRequest(requestBuilder.build(), captureCallback, cameraHandler)
                         onRecovered?.invoke()
@@ -1242,7 +1343,7 @@ class CameraVideoStreamer(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (cameraOpenGen.get() != gen) return
+                    if (!running.get() || cameraOpenGen.get() != gen || captureSessionGen.get() != sessionGen) return
                     if (forceFpsOverride == null && reqFps >= 50) {
                         GubCamLogger.w(TAG, "60 FPS session configure rejected; falling back to 30 FPS")
                         fps = 30
@@ -1280,8 +1381,8 @@ class CameraVideoStreamer(
         }
     }
 
-    private fun netTxLoop() {
-        while (running.get() && encodingActive.get()) {
+    private fun netTxLoop(holder: ActiveEncoder) {
+        while (running.get() && encodingActive.get() && activeEncoder === holder) {
             val pkt = try {
                 pendingTxQueue.poll(20L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
@@ -1389,7 +1490,8 @@ class CameraVideoStreamer(
         return true
     }
 
-    private fun drainEncoderLoop(codec: MediaCodec) {
+    private fun drainEncoderLoop(holder: ActiveEncoder) {
+        val codec = holder.codec
         val info = MediaCodec.BufferInfo()
         var lastConnGen = -1L
         var configSentForConn = false
@@ -1404,8 +1506,10 @@ class CameraVideoStreamer(
         var encWallMaxUs = 0L
         var encHitches = 0
         var cadenceTick = 0
+        var fatalError = false
 
-        while (running.get() && encodingActive.get()) {
+        try {
+        while (running.get() && encodingActive.get() && activeEncoder === holder) {
             if (txConfigInvalidated.getAndSet(false)) {
                 configSentForConn = false
             }
@@ -1443,8 +1547,9 @@ class CameraVideoStreamer(
             val outputIndex = try {
                 codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
             } catch (t: Throwable) {
-                if (running.get() && encodingActive.get()) {
-                    Log.e(TAG, "dequeueOutputBuffer failed", t)
+                if (running.get() && encodingActive.get() && activeEncoder === holder) {
+                    GubCamLogger.w(TAG, "dequeueOutputBuffer failed — scheduling encoder recovery", t)
+                    fatalError = true
                 }
                 break
             }
@@ -1588,6 +1693,24 @@ class CameraVideoStreamer(
                 windowFrames = 0
                 windowBytes = 0L
                 windowStartNs = nowNs
+            }
+        }
+        } finally {
+            holder.drainExited.set(true)
+            if (holder.releaseDeferred.get()) {
+                holder.releaseOnce()
+            }
+            if (fatalError && running.get() && activeEncoder === holder) {
+                encodingActive.set(false)
+                cameraHandler?.post {
+                    if (!running.get() || activeEncoder !== holder) return@post
+                    closeSessionOnly()
+                    releaseCodecOnly()
+                    cachedCsd = null
+                    if (!pausedForQr.get()) {
+                        startEncodingInternal(openCameraIfClosed = true)
+                    }
+                }
             }
         }
     }

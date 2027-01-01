@@ -35,7 +35,7 @@ final class ScreenEncoder {
     private final OutputStream out;
     private final Object writeLock;
     private final Runnable onFatalError;
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
     private final AtomicBoolean keyframeRequested = new AtomicBoolean(false);
     private final AtomicInteger pendingFps = new AtomicInteger(0);
 
@@ -196,7 +196,7 @@ final class ScreenEncoder {
     }
 
     void runLoop() {
-        running.set(true);
+        if (stopped.get()) return;
         refreshDisplayInfo();
         int[] encSize = computeEncodedSize(displayWidth, displayHeight);
         int ew = encSize[0];
@@ -204,8 +204,11 @@ final class ScreenEncoder {
 
         try {
             codec = createAndConfigureEncoder(ew, eh);
+            if (stopped.get()) return;
             inputSurface = codec.createInputSurface();
+            if (stopped.get()) return;
             createVirtualDisplayMirror(ew, eh);
+            if (stopped.get()) return;
             codec.start();
 
             System.out.println("[gubcam-agent] ScreenEncoder started (" + (activeHevc ? "HEVC" : "H.264") + "): "
@@ -219,7 +222,7 @@ final class ScreenEncoder {
             byte[] scratch = new byte[256 * 1024];
             long startMonoNs = System.nanoTime();
 
-            while (running.get()) {
+            while (!stopped.get()) {
                 long nowMs = System.currentTimeMillis();
                 if (nowMs - lastDisplayCheckMs >= 300L) {
                     lastDisplayCheckMs = nowMs;
@@ -323,7 +326,7 @@ final class ScreenEncoder {
                 }
             }
         } catch (Throwable t) {
-            if (running.get()) {
+            if (!stopped.get()) {
                 System.err.println("[gubcam-agent] ScreenEncoder error: " + t.getMessage());
                 if (onFatalError != null) {
                     onFatalError.run();
@@ -405,7 +408,7 @@ final class ScreenEncoder {
     }
 
     void stop() {
-        running.set(false);
+        stopped.set(true);
     }
 
     private void stopAndRelease() {

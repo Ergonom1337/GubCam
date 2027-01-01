@@ -167,6 +167,9 @@ impl AudioDecoder {
         out_unit: &mut Vec<f32>,
     ) -> Result<usize, AudioError> {
         out_unit.clear();
+        if packet.is_empty() {
+            return Ok(0);
+        }
         match &mut self.backend {
             DecoderBackend::PcmS16Le => {
                 if packet.len() % (2 * self.channels) != 0 {

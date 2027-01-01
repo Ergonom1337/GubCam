@@ -2881,11 +2881,25 @@ pub fn draw_settings_drawer(
                                 };
                                 let localized_badge = match (m3e.lang, input.vcam_status_badge) {
                                     (crate::m3e_ui::i18n::Language::Ru, "Disabled") => "выкл.",
+                                    (crate::m3e_ui::i18n::Language::Ru, "SHM Unavailable") => {
+                                        "SHM недоступна"
+                                    }
+                                    (crate::m3e_ui::i18n::Language::Ru, "Standby") => "ожидание",
+                                    (crate::m3e_ui::i18n::Language::Ru, "Standby (Audio-Only)") => {
+                                        "ожидание (режим звука)"
+                                    }
+                                    (crate::m3e_ui::i18n::Language::Ru, "OS Camera Live") => {
+                                        "в эфире (ОС)"
+                                    }
+                                    (crate::m3e_ui::i18n::Language::Ru, "Streaming (SHM Active)") => {
+                                        "в эфире (SHM)"
+                                    }
                                     (crate::m3e_ui::i18n::Language::Ru, b)
                                         if b.starts_with("SHM Ready") =>
                                     {
                                         "готова (SHM)"
                                     }
+                                    (crate::m3e_ui::i18n::Language::Ru, "Frozen") => "заморозка",
                                     (crate::m3e_ui::i18n::Language::Ru, b)
                                         if b.starts_with("Live") =>
                                     {
@@ -3398,29 +3412,29 @@ pub fn draw_settings_drawer(
                                     actions.set_zoom = Some(zoom);
                                 }
 
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(s.lbl_rotation)
-                                        .size(12.0)
-                                        .color(scheme.on_surface_variant),
-                                );
-                                ui.add_space(4.0);
                                 let mut grade = input.grade;
                                 let mut grade_dirty = false;
-                                if let Some(rot) = draw_segmented_pills(
-                                    ui,
-                                    scheme,
-                                    "drawer_rot_pills",
-                                    Some(grade.rotation_steps % 4),
-                                    &[(0u32, "0°"), (1u32, "90°"), (2u32, "180°"), (3u32, "270°")],
-                                ) {
-                                    if rot != (grade.rotation_steps % 4) {
-                                        grade.rotation_steps = rot;
-                                        grade_dirty = true;
-                                    }
-                                }
-
                                 if input.current_mode != OperatingMode::ScreenMirror {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(s.lbl_rotation)
+                                            .size(12.0)
+                                            .color(scheme.on_surface_variant),
+                                    );
+                                    ui.add_space(4.0);
+                                    if let Some(rot) = draw_segmented_pills(
+                                        ui,
+                                        scheme,
+                                        "drawer_rot_pills",
+                                        Some(grade.rotation_steps % 4),
+                                        &[(0u32, "0°"), (1u32, "90°"), (2u32, "180°"), (3u32, "270°")],
+                                    ) {
+                                        if rot != (grade.rotation_steps % 4) {
+                                            grade.rotation_steps = rot;
+                                            grade_dirty = true;
+                                        }
+                                    }
+
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(s.lbl_aspect_ratio)
@@ -3461,28 +3475,28 @@ pub fn draw_settings_drawer(
                                             grade_dirty = true;
                                         }
                                     }
-                                }
 
-                                ui.add_space(4.0);
-                                if draw_m3e_switch_tip(
-                                    ui,
-                                    scheme,
-                                    &mut grade.mirror_x,
-                                    s.lbl_mirror_x,
-                                    s.lbl_mirror_x,
-                                    Some(s.tip_mirror_x),
-                                ) {
-                                    grade_dirty = true;
-                                }
-                                if draw_m3e_switch_tip(
-                                    ui,
-                                    scheme,
-                                    &mut grade.mirror_y,
-                                    s.lbl_mirror_y,
-                                    s.lbl_mirror_y,
-                                    Some(s.tip_mirror_y),
-                                ) {
-                                    grade_dirty = true;
+                                    ui.add_space(4.0);
+                                    if draw_m3e_switch_tip(
+                                        ui,
+                                        scheme,
+                                        &mut grade.mirror_x,
+                                        s.lbl_mirror_x,
+                                        s.lbl_mirror_x,
+                                        Some(s.tip_mirror_x),
+                                    ) {
+                                        grade_dirty = true;
+                                    }
+                                    if draw_m3e_switch_tip(
+                                        ui,
+                                        scheme,
+                                        &mut grade.mirror_y,
+                                        s.lbl_mirror_y,
+                                        s.lbl_mirror_y,
+                                        Some(s.tip_mirror_y),
+                                    ) {
+                                        grade_dirty = true;
+                                    }
                                 }
 
                                 let mut ev = input.ev_comp;

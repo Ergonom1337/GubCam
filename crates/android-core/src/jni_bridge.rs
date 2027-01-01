@@ -501,6 +501,53 @@ pub extern "system" fn Java_com_gubcam_app_NativeBridge_pollCameraCommand<'calle
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_gubcam_app_NativeBridge_pollModeRequest<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JString<'caller>> {
+            let out = match global_session().poll_mode_request() {
+                Some((req_id, mode)) => format!("{req_id}:{mode}"),
+                None => String::new(),
+            };
+            env.new_string(out)
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendOperatingModeAck<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    request_id: jlong,
+    active_mode: jint,
+    ok: jboolean,
+    error: JString<'caller>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jboolean> {
+            let Ok(req_id) = u32::try_from(request_id) else {
+                return Ok(JNI_FALSE);
+            };
+            let Ok(mode_u8) = u8::try_from(active_mode) else {
+                return Ok(JNI_FALSE);
+            };
+            let err_str = error.try_to_string(env).unwrap_or_default();
+            let err_opt = if err_str.is_empty() {
+                None
+            } else {
+                Some(err_str.as_str())
+            };
+            let sent = global_session()
+                .send_operating_mode_ack(req_id, mode_u8, ok, err_opt)
+                .is_ok();
+            Ok(if sent { JNI_TRUE } else { JNI_FALSE })
+        })
+        .resolve::<LogErrorAndDefault>()
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_gubcam_app_NativeBridge_sendDeviceHealth<'caller>(
     mut unowned_env: EnvUnowned<'caller>,

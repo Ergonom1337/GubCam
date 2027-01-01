@@ -8,8 +8,6 @@ import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -175,6 +173,7 @@ internal fun GubCamExpressiveScreen(
     onOpenDeveloperOptions: () -> Unit,
     onPermissionError: (String) -> Unit,
     onPreviewSurfaceChanged: (Surface?, SurfaceTexture?) -> Unit,
+    onPreviewSurfaceDestroyed: (Surface) -> Unit,
     onSelectCameraId: (String) -> Unit,
     onSelectVideoFormat: (width: Int, height: Int, fps: Int, bitrateKbps: Int, useHevc: Boolean) -> Unit,
     onRotateQuick: () -> Unit,
@@ -330,6 +329,7 @@ internal fun GubCamExpressiveScreen(
                                 isLiveConnected = isLiveConnected,
                                 waitingForConnection = waitingForConnection,
                                 onPreviewSurfaceChanged = onPreviewSurfaceChanged,
+                                onPreviewSurfaceDestroyed = onPreviewSurfaceDestroyed,
                                 onSelectCameraId = onSelectCameraId,
                                 onSelectVideoFormat = onSelectVideoFormat,
                                 onRotate = onRotateQuick,
@@ -497,7 +497,8 @@ internal fun GubCamExpressiveScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .safeDrawingPadding()
-                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                    .padding(horizontal = 24.dp, vertical = 14.dp)
+                    .alpha(if (state.isConnecting) 0.55f else 1f),
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 6.dp,
@@ -508,6 +509,7 @@ internal fun GubCamExpressiveScreen(
                         items = StreamOperatingMode.entries,
                         selected = state.operatingMode,
                         onSelect = onOperatingModeChange,
+                        enabled = !state.isConnecting,
                         label = strings::modeShortLabel,
                         icon = { mode ->
                             when (mode) {
@@ -572,21 +574,6 @@ internal fun GubCamExpressiveScreen(
     }
 }
 
-private fun applySurfaceFrameRate(surface: Surface, fps: Int) {
-    val targetHz = if (fps >= 50) 60f else 30f
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            surface.setFrameRate(
-                targetHz,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-        }
-    } catch (_: Throwable) {}
-}
-
 private data class PreviewTransformParams(
     val width: Int,
     val height: Int,
@@ -641,6 +628,7 @@ private fun LiveCameraPreviewCard(
     isLiveConnected: Boolean,
     waitingForConnection: Boolean,
     onPreviewSurfaceChanged: (Surface?, SurfaceTexture?) -> Unit,
+    onPreviewSurfaceDestroyed: (Surface) -> Unit,
     onSelectCameraId: (String) -> Unit,
     onSelectVideoFormat: (width: Int, height: Int, fps: Int, bitrateKbps: Int, useHevc: Boolean) -> Unit,
     onRotate: () -> Unit,
@@ -711,7 +699,6 @@ private fun LiveCameraPreviewCard(
         ),
     )
 
-    val useHardwareSurfaceView = state.rotationDeg == 0 && !state.mirrorX && !state.mirrorY
     var activeBoundSurface by remember { mutableStateOf<Surface?>(null) }
 
     Column(
@@ -758,182 +745,157 @@ private fun LiveCameraPreviewCard(
                 color = Color(0xFF0B0E13),
             ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                if (useHardwareSurfaceView) {
-                    val latestFps by rememberUpdatedState(state.videoFps)
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            SurfaceView(ctx).apply {
-                                setZOrderOnTop(false)
-                                setZOrderMediaOverlay(false)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    val cornerPx = 24f * ctx.resources.displayMetrics.density
-                                    outlineProvider = object : ViewOutlineProvider() {
-                                        override fun getOutline(view: View, outline: Outline) {
-                                            outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
-                                        }
-                                    }
-                                    clipToOutline = true
-                                }
-                                val t0 = latestTransform
-                                holder.setFixedSize(t0.width, t0.height)
-                                tag = Triple(t0.width, t0.height, latestFps)
-                                holder.addCallback(object : SurfaceHolder.Callback {
-                                    override fun surfaceCreated(h: SurfaceHolder) {
-                                        val t = latestTransform
-                                        h.setFixedSize(t.width, t.height)
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            invalidateOutline()
-                                        }
-                                        val surf = h.surface
-                                        applySurfaceFrameRate(surf, latestFps)
-                                        activeBoundSurface = surf
-                                        onPreviewSurfaceChanged(surf, null)
-                                    }
-
-                                    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            invalidateOutline()
-                                        }
-                                    }
-
-                                    override fun surfaceDestroyed(h: SurfaceHolder) {
-                                        if (activeBoundSurface === h.surface) {
-                                            activeBoundSurface = null
-                                            onPreviewSurfaceChanged(null, null)
-                                        }
-                                    }
-                                })
-                            }
-                        },
-                        update = { sv ->
-                            val desired = Triple(previewBufW, previewBufH, state.videoFps)
-                            if (sv.tag != desired) {
-                                val prev = sv.tag as? Triple<*, *, *>
-                                sv.tag = desired
-                                if (prev?.first != previewBufW || prev?.second != previewBufH) {
-                                    sv.holder.setFixedSize(previewBufW, previewBufH)
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        sv.invalidateOutline()
-                                    }
-                                }
-                                val surf = sv.holder.surface
-                                if (surf != null && surf.isValid) {
-                                    applySurfaceFrameRate(surf, state.videoFps)
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            val cornerPx = 24f * ctx.resources.displayMetrics.density
+                            outlineProvider = object : ViewOutlineProvider() {
+                                override fun getOutline(view: View, outline: Outline) {
+                                    outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
                                 }
                             }
-                        },
-                    )
-                } else {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            TextureView(ctx).apply {
-                                val cornerPx = 24f * ctx.resources.displayMetrics.density
-                                outlineProvider = object : ViewOutlineProvider() {
-                                    override fun getOutline(view: View, outline: Outline) {
-                                        outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
-                                    }
-                                }
-                                clipToOutline = true
-                                var activeSurface: Surface? = null
-                                var reapplyTransformOnNextFrame = false
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                        val t = latestTransform
-                                        st.setDefaultBufferSize(t.width, t.height)
-                                        this@apply.tag = t.width to t.height
-                                        reapplyTransformOnNextFrame = true
-                                        invalidateOutline()
-                                        applyPreviewTransform(
-                                            this@apply,
-                                            w,
-                                            h,
-                                            t.width,
-                                            t.height,
-                                            t.sensorRotDeg,
-                                            t.rotationDeg,
-                                            t.mirrorX,
-                                            t.mirrorY,
-                                        )
-                                        post {
-                                            if (width > 0 && height > 0) {
-                                                val pt = latestTransform
-                                                applyPreviewTransform(
-                                                    this@apply,
-                                                    width,
-                                                    height,
-                                                    pt.width,
-                                                    pt.height,
-                                                    pt.sensorRotDeg,
-                                                    pt.rotationDeg,
-                                                    pt.mirrorX,
-                                                    pt.mirrorY,
-                                                )
-                                            }
-                                        }
-                                        activeSurface?.release()
-                                        val surf = Surface(st)
-                                        activeSurface = surf
-                                        activeBoundSurface = surf
-                                        onPreviewSurfaceChanged(surf, st)
-                                    }
-
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                        val t = latestTransform
-                                        // AOSP TextureView.onSizeChanged() overwrites defaultBufferSize with portrait
-                                        // view pixel dimensions; immediately restore the HAL-matched landscape buffer.
-                                        st.setDefaultBufferSize(t.width, t.height)
-                                        this@apply.tag = t.width to t.height
-                                        reapplyTransformOnNextFrame = true
-                                        invalidateOutline()
-                                        applyPreviewTransform(
-                                            this@apply,
-                                            w,
-                                            h,
-                                            t.width,
-                                            t.height,
-                                            t.sensorRotDeg,
-                                            t.rotationDeg,
-                                            t.mirrorX,
-                                            t.mirrorY,
-                                        )
-                                    }
-
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        if (activeBoundSurface === activeSurface) {
-                                            activeBoundSurface = null
-                                            onPreviewSurfaceChanged(null, null)
-                                        }
-                                        activeSurface?.release()
-                                        activeSurface = null
-                                        this@apply.tag = null
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                                        if (reapplyTransformOnNextFrame && width > 0 && height > 0) {
-                                            reapplyTransformOnNextFrame = false
-                                            val t = latestTransform
+                            clipToOutline = true
+                            var activeSurface: Surface? = null
+                            var reapplyTransformOnNextFrame = false
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    val t = latestTransform
+                                    st.setDefaultBufferSize(t.width, t.height)
+                                    this@apply.tag = listOf(
+                                        w,
+                                        h,
+                                        t.width,
+                                        t.height,
+                                        t.sensorRotDeg,
+                                        t.rotationDeg,
+                                        t.mirrorX,
+                                        t.mirrorY,
+                                    )
+                                    reapplyTransformOnNextFrame = true
+                                    invalidateOutline()
+                                    applyPreviewTransform(
+                                        this@apply,
+                                        w,
+                                        h,
+                                        t.width,
+                                        t.height,
+                                        t.sensorRotDeg,
+                                        t.rotationDeg,
+                                        t.mirrorX,
+                                        t.mirrorY,
+                                    )
+                                    post {
+                                        if (width > 0 && height > 0) {
+                                            val pt = latestTransform
                                             applyPreviewTransform(
                                                 this@apply,
                                                 width,
                                                 height,
-                                                t.width,
-                                                t.height,
-                                                t.sensorRotDeg,
-                                                t.rotationDeg,
-                                                t.mirrorX,
-                                                t.mirrorY,
+                                                pt.width,
+                                                pt.height,
+                                                pt.sensorRotDeg,
+                                                pt.rotationDeg,
+                                                pt.mirrorX,
+                                                pt.mirrorY,
                                             )
                                         }
                                     }
+                                    activeSurface?.release()
+                                    val surf = Surface(st)
+                                    activeSurface = surf
+                                    activeBoundSurface = surf
+                                    onPreviewSurfaceChanged(surf, st)
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                    val t = latestTransform
+                                    // AOSP TextureView.onSizeChanged() overwrites defaultBufferSize with portrait
+                                    // view pixel dimensions; immediately restore the HAL-matched landscape buffer.
+                                    st.setDefaultBufferSize(t.width, t.height)
+                                    this@apply.tag = listOf(
+                                        w,
+                                        h,
+                                        t.width,
+                                        t.height,
+                                        t.sensorRotDeg,
+                                        t.rotationDeg,
+                                        t.mirrorX,
+                                        t.mirrorY,
+                                    )
+                                    reapplyTransformOnNextFrame = true
+                                    invalidateOutline()
+                                    applyPreviewTransform(
+                                        this@apply,
+                                        w,
+                                        h,
+                                        t.width,
+                                        t.height,
+                                        t.sensorRotDeg,
+                                        t.rotationDeg,
+                                        t.mirrorX,
+                                        t.mirrorY,
+                                    )
+                                }
+
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    val destroyed = activeSurface
+                                    if (activeBoundSurface === destroyed) {
+                                        activeBoundSurface = null
+                                    }
+                                    if (destroyed != null) {
+                                        onPreviewSurfaceDestroyed(destroyed)
+                                    }
+                                    activeSurface?.release()
+                                    activeSurface = null
+                                    this@apply.tag = null
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                    if (reapplyTransformOnNextFrame && width > 0 && height > 0) {
+                                        reapplyTransformOnNextFrame = false
+                                        val t = latestTransform
+                                        applyPreviewTransform(
+                                            this@apply,
+                                            width,
+                                            height,
+                                            t.width,
+                                            t.height,
+                                            t.sensorRotDeg,
+                                            t.rotationDeg,
+                                            t.mirrorX,
+                                            t.mirrorY,
+                                        )
+                                    }
                                 }
                             }
-                        },
-                        update = { tv ->
-                            if (tv.width > 0 && tv.height > 0) {
-                                val desiredKey = listOf(
+                        }
+                    },
+                    update = { tv ->
+                        if (tv.width > 0 && tv.height > 0) {
+                            val desiredKey = listOf(
+                                tv.width,
+                                tv.height,
+                                previewBufW,
+                                previewBufH,
+                                state.sensorRotDeg,
+                                state.rotationDeg,
+                                state.mirrorX,
+                                state.mirrorY,
+                            )
+                            if (tv.tag != desiredKey) {
+                                val prevKey = tv.tag as? List<*>
+                                val bufChanged = prevKey == null ||
+                                    prevKey.getOrNull(2) != previewBufW ||
+                                    prevKey.getOrNull(3) != previewBufH
+                                tv.tag = desiredKey
+                                if (bufChanged) {
+                                    tv.surfaceTexture?.setDefaultBufferSize(previewBufW, previewBufH)
+                                }
+                                tv.invalidateOutline()
+                                applyPreviewTransform(
+                                    tv,
                                     tv.width,
                                     tv.height,
                                     previewBufW,
@@ -943,26 +905,10 @@ private fun LiveCameraPreviewCard(
                                     state.mirrorX,
                                     state.mirrorY,
                                 )
-                                if (tv.tag != desiredKey) {
-                                    tv.tag = desiredKey
-                                    tv.surfaceTexture?.setDefaultBufferSize(previewBufW, previewBufH)
-                                    tv.invalidateOutline()
-                                    applyPreviewTransform(
-                                        tv,
-                                        tv.width,
-                                        tv.height,
-                                        previewBufW,
-                                        previewBufH,
-                                        state.sensorRotDeg,
-                                        state.rotationDeg,
-                                        state.mirrorX,
-                                        state.mirrorY,
-                                    )
-                                }
                             }
-                        },
-                    )
-                }
+                        }
+                    },
+                )
 
                 // Sleek Privacy Shield overlay (mirrors Windows host redesign)
                 androidx.compose.animation.AnimatedVisibility(

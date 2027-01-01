@@ -34,6 +34,9 @@ class GubCamScreenService : Service() {
 
         @Volatile
         var onForegroundReady: (() -> Unit)? = null
+
+        @Volatile
+        var onForegroundFailed: ((String) -> Unit)? = null
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -63,14 +66,20 @@ class GubCamScreenService : Service() {
                         startForeground(NOTIFICATION_ID, notification)
                     }
                 } catch (t: Throwable) {
+                    val msg = GubCamLogger.formatThrowable(t)
                     GubCamLogger.e("GubCamScreenService", "startForeground failed", t)
                     isRunning = false
+                    onForegroundReady = null
+                    val failCb = onForegroundFailed
+                    onForegroundFailed = null
+                    failCb?.invoke(msg)
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 acquireWakeLock()
                 isRunning = true
                 GubCamLogger.i("GubCamScreenService", "Screen foreground service started")
+                onForegroundFailed = null
                 onForegroundReady?.let { cb ->
                     onForegroundReady = null
                     cb()

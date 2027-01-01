@@ -52,29 +52,62 @@ class ScreenProjectionStreamer(
         var isIdr: Boolean = false
     }
 
+    private class ActiveCodec(
+        val codec: MediaCodec,
+        val surface: Surface,
+    ) {
+        val releaseDeferred = AtomicBoolean(false)
+        val drainExited = AtomicBoolean(false)
+        val releaseClaimed = AtomicBoolean(false)
+
+        fun releaseOnce() {
+            if (releaseClaimed.compareAndSet(false, true)) {
+                try { codec.stop() } catch (_: Throwable) {}
+                try { codec.release() } catch (_: Throwable) {}
+                try { surface.release() } catch (_: Throwable) {}
+            }
+        }
+    }
+
     private val running = AtomicBoolean(false)
     private val reconfiguring = AtomicBoolean(false)
     private val stoppedCallbackFired = AtomicBoolean(false)
+    private val pipelineLock = Any()
+    private val reconfLock = Any()
     @Volatile
     private var reconfThread: Thread? = null
     @Volatile
     private var pendingResize: Triple<Int, Int, Int>? = null
+    @Volatile
+    private var pendingReconf: Boolean = false
+    @Volatile
+    private var activeCodec: ActiveCodec? = null
+    @Volatile
     private var codec: MediaCodec? = null
+    @Volatile
     private var inputSurface: Surface? = null
+    @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+    @Volatile
     private var videoThread: Thread? = null
+    @Volatile
     private var txThread: Thread? = null
+    @Volatile
     private var audioThread: Thread? = null
+    @Volatile
     private var audioRecord: AudioRecord? = null
     private val pendingTxQueue = ArrayBlockingQueue<TxPacket>(8)
     private val freeTxPool = ArrayBlockingQueue<TxPacket>(10)
     private val txDropUntilIdr = AtomicBoolean(false)
     private val txConfigInvalidated = AtomicBoolean(false)
+    private val consecutiveVideoErrors = AtomicInteger(0)
     private val diagTxMaxUs = AtomicLong(0L)
     private val diagTxDrops = AtomicInteger(0)
     private val diagTxQMax = AtomicInteger(0)
+    @Volatile
     private var displayManager: DisplayManager? = null
     private val displayHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var screenReceiverRegistered = false
     @Volatile
     private var lastFrameSentMs: Long = 0L
@@ -179,9 +212,15 @@ class ScreenProjectionStreamer(
 
         streamStartNs = System.nanoTime()
         lastFrameSentMs = System.currentTimeMillis()
-        startVideoPipeline(ew, eh, dpi)
-        if (enableInternalAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            audioThread = Thread({ drainPlaybackAudioLoop() }, "gubcam-mp-audio").apply { start() }
+        consecutiveVideoErrors.set(0)
+        try {
+            startVideoPipeline(ew, eh, dpi)
+            if (enableInternalAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                audioThread = Thread({ drainPlaybackAudioLoop() }, "gubcam-mp-audio").apply { start() }
+            }
+        } catch (t: Throwable) {
+            stop()
+            throw t
         }
     }
 
@@ -305,35 +344,87 @@ class ScreenProjectionStreamer(
 
     private fun startVideoPipeline(ew: Int, eh: Int, dpi: Int) {
         val (enc, surface, isHevc) = createConfiguredEncoder(ew, eh)
-        activeHevc = isHevc
-        codec = enc
-        inputSurface = surface
-        curWidth = ew
-        curHeight = eh
-        curDpi = dpi
-
-        val vd = virtualDisplay
-        if (vd == null) {
-            virtualDisplay = projection.createVirtualDisplay(
-                "GubCamScreen",
-                ew,
-                eh,
-                dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                null,
-            )
-        } else {
-            vd.resize(ew, eh, dpi)
-            vd.surface = surface
+        val holder = ActiveCodec(enc, surface)
+        val started = synchronized(pipelineLock) {
+            if (!running.get()) {
+                false
+            } else {
+                try {
+                    val vd = virtualDisplay
+                    if (vd == null) {
+                        virtualDisplay = projection.createVirtualDisplay(
+                            "GubCamScreen",
+                            ew,
+                            eh,
+                            dpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            surface,
+                            null,
+                            null,
+                        )
+                    } else {
+                        vd.resize(ew, eh, dpi)
+                        vd.surface = surface
+                    }
+                    enc.start()
+                    activeHevc = isHevc
+                    activeCodec = holder
+                    codec = enc
+                    inputSurface = surface
+                    curWidth = ew
+                    curHeight = eh
+                    curDpi = dpi
+                    drainPendingTxQueue()
+                    txDropUntilIdr.set(false)
+                    txConfigInvalidated.set(false)
+                    txThread = Thread({ txLoop(holder) }, "gubcam-mp-net-tx").apply { start() }
+                    videoThread = Thread({ drainVideoLoop(holder, ew, eh) }, "gubcam-mp-video").apply { start() }
+                    true
+                } catch (t: Throwable) {
+                    try { virtualDisplay?.surface = null } catch (_: Throwable) {}
+                    holder.releaseOnce()
+                    throw t
+                }
+            }
         }
-        enc.start()
+        if (!started) {
+            holder.releaseOnce()
+        }
+    }
+
+    private fun teardownVideoPipeline() {
+        val oldHolder: ActiveCodec?
+        val oldThread: Thread?
+        val oldTxThread: Thread?
+        synchronized(pipelineLock) {
+            oldHolder = activeCodec
+            oldThread = videoThread
+            oldTxThread = txThread
+            activeCodec = null
+            codec = null
+            inputSurface = null
+            videoThread = null
+            txThread = null
+            try { virtualDisplay?.surface = null } catch (_: Throwable) {}
+        }
+        if (oldHolder != null) {
+            try { oldHolder.codec.signalEndOfInputStream() } catch (_: Throwable) {}
+            try { oldHolder.codec.stop() } catch (_: Throwable) {}
+        }
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            try { oldThread.join(1500) } catch (_: Throwable) {}
+        }
         drainPendingTxQueue()
-        txDropUntilIdr.set(false)
-        txConfigInvalidated.set(false)
-        txThread = Thread({ txLoop(enc) }, "gubcam-mp-net-tx").apply { start() }
-        videoThread = Thread({ drainVideoLoop(enc, ew, eh) }, "gubcam-mp-video").apply { start() }
+        oldTxThread?.interrupt()
+        if (oldTxThread != null && oldTxThread !== Thread.currentThread()) {
+            try { oldTxThread.join(500) } catch (_: Throwable) {}
+        }
+        if (oldHolder != null) {
+            oldHolder.releaseDeferred.set(true)
+            if (oldHolder.drainExited.get() || oldThread == null || !oldThread.isAlive) {
+                oldHolder.releaseOnce()
+            }
+        }
     }
 
     private fun drainPendingTxQueue() {
@@ -343,15 +434,15 @@ class ScreenProjectionStreamer(
         }
     }
 
-    private fun txLoop(enc: MediaCodec) {
-        while (running.get() && codec === enc) {
+    private fun txLoop(holder: ActiveCodec) {
+        while (running.get() && activeCodec === holder) {
             val pkt = try {
                 pendingTxQueue.poll(50L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 break
             } ?: continue
             try {
-                if (!running.get() || codec !== enc) break
+                if (!running.get() || activeCodec !== holder) break
                 val t0 = System.nanoTime()
                 val sent = NativeBridge.sendVideoFrameDirect(
                     pkt.buf,
@@ -441,56 +532,61 @@ class ScreenProjectionStreamer(
 
     private fun recreateVideoPipeline(ew: Int, eh: Int, dpi: Int) {
         if (!running.get()) return
-        if (!reconfiguring.compareAndSet(false, true)) {
+        val shouldSpawn = synchronized(reconfLock) {
+            if (!running.get()) return
             pendingResize = Triple(ew, eh, dpi)
-            return
+            pendingReconf = true
+            reconfiguring.compareAndSet(false, true)
         }
+        if (!shouldSpawn) return
         val t = Thread({
+            var failed = false
             try {
-                var target = Triple(ew, eh, dpi)
                 while (running.get()) {
-                    val oldThread = videoThread
-                    val oldTxThread = txThread
-                    val oldCodec = codec
-                    val oldSurface = inputSurface
-                    codec = null
-                    inputSurface = null
-                    videoThread = null
-                    txThread = null
-                    virtualDisplay?.surface = null
-                    try { oldCodec?.signalEndOfInputStream() } catch (_: Throwable) {}
-                    try { oldCodec?.stop() } catch (_: Throwable) {}
-                    try { oldThread?.join(1500) } catch (_: Throwable) {}
-                    drainPendingTxQueue()
-                    oldTxThread?.interrupt()
-                    try { oldTxThread?.join(500) } catch (_: Throwable) {}
-                    if (oldThread?.isAlive != true) {
-                        try { oldCodec?.release() } catch (_: Throwable) {}
-                        try { oldSurface?.release() } catch (_: Throwable) {}
+                    val target = synchronized(reconfLock) {
+                        val req = pendingResize
+                        val hasPending = pendingReconf
+                        pendingResize = null
+                        pendingReconf = false
+                        if (!hasPending || req == null) {
+                            reconfiguring.set(false)
+                            return@Thread
+                        }
+                        req
                     }
+                    teardownVideoPipeline()
                     if (!running.get()) break
                     startVideoPipeline(target.first, target.second, target.third)
-                    val next = pendingResize
-                    pendingResize = null
-                    if (next == null || (next.first == target.first && next.second == target.second)) {
-                        break
-                    }
-                    target = next
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    failed = true
+                    GubCamLogger.e("ScreenProjectionStreamer", "Failed to recreate video pipeline", t)
+                }
             } finally {
-                reconfiguring.set(false)
+                synchronized(reconfLock) {
+                    pendingReconf = false
+                    reconfiguring.set(false)
+                }
+                if (failed && running.get()) {
+                    stop()
+                    if (stoppedCallbackFired.compareAndSet(false, true)) {
+                        displayHandler.post(onStopped)
+                    }
+                }
             }
         }, "gubcam-mp-reconf")
         reconfThread = t
         t.start()
     }
 
-    private fun drainVideoLoop(enc: MediaCodec, ew: Int, eh: Int) {
+    private fun drainVideoLoop(holder: ActiveCodec, ew: Int, eh: Int) {
+        val enc = holder.codec
         val info = MediaCodec.BufferInfo()
         val startNs = if (streamStartNs > 0L) streamStartNs else System.nanoTime()
         var csdSentGen = -1L
         var lastCsd: ByteArray? = null
+        var formatChangedSeen = false
         var videoPtsOffsetUs: Long? = null
         var diagWinStartNs = System.nanoTime()
         var diagFrames = 0
@@ -499,9 +595,10 @@ class ScreenProjectionStreamer(
         var ptsMinUs = Long.MAX_VALUE
         var ptsMaxUs = 0L
         var wallMaxUs = 0L
+        var loopError: Throwable? = null
 
         try {
-            while (running.get() && codec === enc) {
+            while (running.get() && activeCodec === holder) {
                 if (txConfigInvalidated.getAndSet(false)) {
                     csdSentGen = -1L
                 }
@@ -510,7 +607,7 @@ class ScreenProjectionStreamer(
                 if (connected && gen != csdSentGen) {
                     drainPendingTxQueue()
                     txDropUntilIdr.set(false)
-                    val csd = lastCsd ?: extractCsd(enc.outputFormat)
+                    val csd = lastCsd ?: if (formatChangedSeen) safeExtractCsd(enc) else ByteArray(0)
                     if (csd.isNotEmpty()) {
                         lastCsd = csd
                         if (NativeBridge.sendVideoConfigWithCodec(ew, eh, fps * 100, 0, activeHevc, csd)) {
@@ -537,7 +634,8 @@ class ScreenProjectionStreamer(
                 when {
                     idx == MediaCodec.INFO_TRY_AGAIN_LATER -> continue
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val csd = extractCsd(enc.outputFormat)
+                        formatChangedSeen = true
+                        val csd = safeExtractCsd(enc)
                         if (csd.isNotEmpty()) {
                             lastCsd = csd
                             drainPendingTxQueue()
@@ -564,7 +662,7 @@ class ScreenProjectionStreamer(
                                     }
                                 } else {
                                     if (connected && csdSentGen != gen) {
-                                        val csd = lastCsd ?: extractCsd(enc.outputFormat)
+                                        val csd = lastCsd ?: if (formatChangedSeen) safeExtractCsd(enc) else ByteArray(0)
                                         if (csd.isNotEmpty()) {
                                             lastCsd = csd
                                             drainPendingTxQueue()
@@ -603,6 +701,7 @@ class ScreenProjectionStreamer(
                                                 enc = enc,
                                             )
                                         ) {
+                                            consecutiveVideoErrors.set(0)
                                             diagFrames++
                                         }
                                         if (nowNs - diagWinStartNs >= 2_000_000_000L) {
@@ -637,14 +736,32 @@ class ScreenProjectionStreamer(
                                 }
                             }
                         } finally {
-                            enc.releaseOutputBuffer(idx, false)
+                            try { enc.releaseOutputBuffer(idx, false) } catch (_: Throwable) {}
                         }
                     }
                 }
             }
         } catch (t: Throwable) {
-            if (running.get()) {
+            if (running.get() && activeCodec === holder) {
+                loopError = t
                 GubCamLogger.w("ScreenProjectionStreamer", "Video loop failed", t)
+            }
+        } finally {
+            holder.drainExited.set(true)
+            if (holder.releaseDeferred.get()) {
+                holder.releaseOnce()
+            }
+            if (loopError != null && running.get() && activeCodec === holder) {
+                if (consecutiveVideoErrors.incrementAndGet() <= 2 && curWidth > 0 && curHeight > 0) {
+                    recreateVideoPipeline(curWidth, curHeight, curDpi)
+                } else {
+                    displayHandler.post {
+                        stop()
+                        if (stoppedCallbackFired.compareAndSet(false, true)) {
+                            onStopped()
+                        }
+                    }
+                }
             }
         }
     }
@@ -744,19 +861,39 @@ class ScreenProjectionStreamer(
         }
     }
 
+    private fun safeExtractCsd(enc: MediaCodec): ByteArray {
+        return try {
+            extractCsd(enc.outputFormat)
+        } catch (_: Throwable) {
+            ByteArray(0)
+        }
+    }
+
+    private fun hasAnnexBStartCode(data: ByteArray): Boolean {
+        return (data.size >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte()) ||
+            (data.size >= 3 && data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte())
+    }
+
     private fun extractCsd(fmt: MediaFormat): ByteArray {
-        val csd0 = fmt.getByteBuffer("csd-0")
-        val csd1 = fmt.getByteBuffer("csd-1")
-        val n0 = csd0?.remaining() ?: 0
-        val n1 = csd1?.remaining() ?: 0
-        val out = ByteArray(n0 + n1)
-        csd0?.duplicate()?.get(out, 0, n0)
-        csd1?.duplicate()?.get(out, n0, n1)
-        return out
+        val out = java.io.ByteArrayOutputStream()
+        val startCode4 = byteArrayOf(0, 0, 0, 1)
+        for (key in listOf("csd-0", "csd-1")) {
+            val buf = try { fmt.getByteBuffer(key) } catch (_: Throwable) { null } ?: continue
+            val n = buf.remaining()
+            if (n <= 0) continue
+            val bytes = ByteArray(n)
+            buf.duplicate().get(bytes, 0, n)
+            if (!hasAnnexBStartCode(bytes)) {
+                out.write(startCode4)
+            }
+            out.write(bytes)
+        }
+        return out.toByteArray()
     }
 
     fun stop() {
         if (!running.getAndSet(false)) return
+        displayHandler.removeCallbacksAndMessages(null)
         if (screenReceiverRegistered) {
             try { context.unregisterReceiver(screenWakeReceiver) } catch (_: Throwable) {}
             screenReceiverRegistered = false
@@ -764,36 +901,37 @@ class ScreenProjectionStreamer(
         try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
         displayManager = null
         try { projection.unregisterCallback(projectionCallback) } catch (_: Throwable) {}
-        try { virtualDisplay?.release() } catch (_: Throwable) {}
-        virtualDisplay = null
-        val recRef = audioRecord
-        val codecRef = codec
-        val surfRef = inputSurface
-        try { recRef?.stop() } catch (_: Throwable) {}
-        try { codecRef?.signalEndOfInputStream() } catch (_: Throwable) {}
-        try { codecRef?.stop() } catch (_: Throwable) {}
-        try { reconfThread?.join(1500) } catch (_: Throwable) {}
+
+        // Nudge active codec so any in-progress reconf/video thread unblocks quickly before join.
+        val preCodec = codec
+        try { preCodec?.signalEndOfInputStream() } catch (_: Throwable) {}
+        try { preCodec?.stop() } catch (_: Throwable) {}
+
+        val rt = reconfThread
         reconfThread = null
-        val vt = videoThread
-        val tx = txThread
+        if (rt != null && rt !== Thread.currentThread()) {
+            try { rt.join(1500) } catch (_: Throwable) {}
+        }
+
+        // Now tear down whatever final video pipeline exists (including one just created by reconfThread).
+        teardownVideoPipeline()
+        val vd = synchronized(pipelineLock) {
+            val ref = virtualDisplay
+            virtualDisplay = null
+            ref
+        }
+        try { vd?.release() } catch (_: Throwable) {}
+
+        val recRef = audioRecord
         val at = audioThread
-        try { vt?.join(1500) } catch (_: Throwable) {}
-        drainPendingTxQueue()
-        tx?.interrupt()
-        try { tx?.join(500) } catch (_: Throwable) {}
-        try { at?.join(1500) } catch (_: Throwable) {}
-        videoThread = null
-        txThread = null
         audioThread = null
-        if (at?.isAlive != true) {
+        try { recRef?.stop() } catch (_: Throwable) {}
+        if (at != null && at !== Thread.currentThread()) {
+            try { at.join(1500) } catch (_: Throwable) {}
+        }
+        if (at == null || !at.isAlive) {
             try { recRef?.release() } catch (_: Throwable) {}
             audioRecord = null
-        }
-        if (vt?.isAlive != true) {
-            try { codecRef?.release() } catch (_: Throwable) {}
-            codec = null
-            try { surfRef?.release() } catch (_: Throwable) {}
-            inputSurface = null
         }
         try { projection.stop() } catch (_: Throwable) {}
     }

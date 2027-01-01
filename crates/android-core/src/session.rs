@@ -325,18 +325,35 @@ fn format_camera_control_cmd(cmd: CameraControlCmd) -> Option<String> {
     }
 }
 
+struct UsbListenerGuard {
+    active: Arc<AtomicBool>,
+    listener_gen: Arc<AtomicU64>,
+    my_gen: u64,
+}
+
+impl Drop for UsbListenerGuard {
+    fn drop(&mut self) {
+        if self.listener_gen.load(Ordering::Acquire) == self.my_gen {
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SharedRxState {
     generation: Arc<AtomicU64>,
     conn_gen: Arc<AtomicU64>,
-    writer: Arc<Mutex<Option<ActiveWriter>>>,
-    writer_shutdown: Arc<Mutex<Option<StreamShutdown>>>,
+    writer: Arc<Mutex<Option<(u64, ActiveWriter)>>>,
+    writer_shutdown: Arc<Mutex<Option<(u64, StreamShutdown)>>>,
+    audio_encoder: Arc<Mutex<Option<AudioEncoderState>>>,
     connected: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
     remote_muted: Arc<AtomicBool>,
     requested_mode: Arc<AtomicU8>,
+    pending_mode_requests: Arc<Mutex<VecDeque<(u32, u8)>>>,
     requested_audio_codec: Arc<AtomicU8>,
     remote_disconnect_requested: Arc<AtomicBool>,
+    last_mic_peak_dbfs_x100: Arc<AtomicI32>,
     control_seq: Arc<AtomicU32>,
     telemetry_seq: Arc<AtomicU32>,
     pending_scrcpy_events: Arc<Mutex<VecDeque<(u16, Vec<u8>)>>>,
@@ -345,11 +362,40 @@ struct SharedRxState {
     last_clipboard_hash: Arc<AtomicU64>,
 }
 
+fn reset_per_connection_state(rx_state: &SharedRxState) {
+    rx_state.keyframe_requested.store(false, Ordering::Release);
+    rx_state.remote_muted.store(false, Ordering::Release);
+    rx_state.requested_mode.store(0, Ordering::Release);
+    rx_state.requested_audio_codec.store(0, Ordering::Release);
+    rx_state
+        .remote_disconnect_requested
+        .store(false, Ordering::Release);
+    rx_state
+        .last_mic_peak_dbfs_x100
+        .store(SILENCE_DBFS_X100, Ordering::Release);
+    rx_state.last_clipboard_hash.store(0, Ordering::Release);
+    if let Ok(mut q) = rx_state.pending_mode_requests.lock() {
+        q.clear();
+    }
+    if let Ok(mut q) = rx_state.pending_scrcpy_events.lock() {
+        q.clear();
+    }
+    if let Ok(mut q) = rx_state.camera_cmd_queue.lock() {
+        q.clear();
+    }
+    if let Ok(mut c) = rx_state.pending_clipboard_rx.lock() {
+        *c = None;
+    }
+    if let Ok(mut enc_guard) = rx_state.audio_encoder.lock() {
+        *enc_guard = None;
+    }
+}
+
 /// Thread-safe streaming session managing handshake, video/audio config/frame TX,
 /// control commands, and background RX for host feedback, scrcpy input, and clipboard.
 pub struct CoreSession {
-    writer: Arc<Mutex<Option<ActiveWriter>>>,
-    writer_shutdown: Arc<Mutex<Option<StreamShutdown>>>,
+    writer: Arc<Mutex<Option<(u64, ActiveWriter)>>>,
+    writer_shutdown: Arc<Mutex<Option<(u64, StreamShutdown)>>>,
     connected: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
     handshake_seq: Arc<AtomicU32>,
@@ -358,12 +404,14 @@ pub struct CoreSession {
     control_seq: Arc<AtomicU32>,
     telemetry_seq: Arc<AtomicU32>,
     clipboard_seq: Arc<AtomicU64>,
-    audio_encoder: Mutex<Option<AudioEncoderState>>,
+    audio_encoder: Arc<Mutex<Option<AudioEncoderState>>>,
     muted: Arc<AtomicBool>,
     remote_muted: Arc<AtomicBool>,
     last_mic_peak_dbfs_x100: Arc<AtomicI32>,
     /// `0 = none`, `1 = CameraAudio`, `2 = AudioOnly`, `3 = ScreenMirror`.
     requested_mode: Arc<AtomicU8>,
+    /// Queued `(request_id, target_mode)` requests awaiting Android-side permission check & ack.
+    pending_mode_requests: Arc<Mutex<VecDeque<(u32, u8)>>>,
     /// `0 = none`, `1 = PCM`, `2 = Opus`.
     requested_audio_codec: Arc<AtomicU8>,
     remote_disconnect_requested: Arc<AtomicBool>,
@@ -376,6 +424,9 @@ pub struct CoreSession {
     /// Incremented on every accepted/connected peer so stale RX threads never kill
     /// a newly accepted USB connection sharing the same listener generation.
     conn_gen: Arc<AtomicU64>,
+    usb_listener_active: Arc<AtomicBool>,
+    usb_listener_gen: Arc<AtomicU64>,
+    usb_device_name: Arc<Mutex<String>>,
 }
 
 impl Default for CoreSession {
@@ -397,11 +448,12 @@ impl CoreSession {
             control_seq: Arc::new(AtomicU32::new(1)),
             telemetry_seq: Arc::new(AtomicU32::new(1)),
             clipboard_seq: Arc::new(AtomicU64::new(1)),
-            audio_encoder: Mutex::new(None),
+            audio_encoder: Arc::new(Mutex::new(None)),
             muted: Arc::new(AtomicBool::new(false)),
             remote_muted: Arc::new(AtomicBool::new(false)),
             last_mic_peak_dbfs_x100: Arc::new(AtomicI32::new(SILENCE_DBFS_X100)),
             requested_mode: Arc::new(AtomicU8::new(0)),
+            pending_mode_requests: Arc::new(Mutex::new(VecDeque::new())),
             requested_audio_codec: Arc::new(AtomicU8::new(0)),
             remote_disconnect_requested: Arc::new(AtomicBool::new(false)),
             pending_scrcpy_events: Arc::new(Mutex::new(VecDeque::new())),
@@ -410,6 +462,9 @@ impl CoreSession {
             last_clipboard_hash: Arc::new(AtomicU64::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
             conn_gen: Arc::new(AtomicU64::new(0)),
+            usb_listener_active: Arc::new(AtomicBool::new(false)),
+            usb_listener_gen: Arc::new(AtomicU64::new(0)),
+            usb_device_name: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -444,7 +499,7 @@ impl CoreSession {
             &report,
         )?;
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -475,7 +530,7 @@ impl CoreSession {
             report,
         )?;
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -509,7 +564,7 @@ impl CoreSession {
             state,
         )?;
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -554,7 +609,7 @@ impl CoreSession {
             payload,
         )?;
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -571,9 +626,10 @@ impl CoreSession {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Monotonically incremented on every connect / listen / disconnect cycle.
+    /// Monotonically incremented on every established connection (including USB reconnects
+    /// on the same abstract listener) and disconnect so streamers always resend Video/AudioConfig.
     pub fn session_generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.conn_gen.load(Ordering::Acquire)
     }
 
     /// Atomically reads and clears any pending keyframe request from the host.
@@ -590,6 +646,68 @@ impl CoreSession {
     /// Returns `0` for none, `1` for `CameraAudio`, `2` for `AudioOnly`, `3` for `ScreenMirror`.
     pub fn take_requested_mode(&self) -> u8 {
         self.requested_mode.swap(0, Ordering::AcqRel)
+    }
+
+    /// Pops the next pending `(request_id, target_mode)` host mode-switch request so Android
+    /// can validate permissions before acknowledging via `send_operating_mode_ack()`.
+    pub fn poll_mode_request(&self) -> Option<(u32, u8)> {
+        self.pending_mode_requests
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+    }
+
+    /// Sends `SetOperatingModeAck` on Channel 1 after Android validates and applies (or rejects)
+    /// a host `SetOperatingModeReq`.
+    pub fn send_operating_mode_ack(
+        &self,
+        request_id: u32,
+        active_mode: u8,
+        ok: bool,
+        error: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let active = match active_mode {
+            1 => OperatingMode::CameraAudio,
+            2 => OperatingMode::AudioOnly,
+            3 => OperatingMode::ScreenMirror,
+            other => return Err(SessionError::InvalidOperatingMode(other)),
+        };
+        if !self.is_connected() {
+            return Err(SessionError::NotConnected);
+        }
+        let ack = SetOperatingModeAck {
+            request_id,
+            active_mode: active,
+            ok,
+            error: error
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        let seq = self.control_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = Frame::from_postcard(
+            ChannelId::Control,
+            FrameFlags::NONE,
+            MSG_SET_OPERATING_MODE_ACK,
+            0,
+            seq,
+            &ack,
+        )?;
+        let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
+        let Some((_, active_writer)) = guard.as_mut() else {
+            return Err(SessionError::NotConnected);
+        };
+        if let Err(e) = active_writer
+            .write_frame_maybe_encrypted(&frame)
+            .and_then(|_| {
+                active_writer.stream.flush()?;
+                Ok(())
+            })
+        {
+            self.mark_disconnected_locked(&mut guard);
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Atomically reads and clears any pending audio codec requested by the host (`0=none, 1=PCM, 2=Opus`).
@@ -613,23 +731,15 @@ impl CoreSession {
     pub fn disconnect(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.conn_gen.fetch_add(1, Ordering::AcqRel);
+        self.usb_listener_active.store(false, Ordering::Release);
         self.connected.store(false, Ordering::Release);
-        self.keyframe_requested.store(false, Ordering::Release);
-        self.remote_muted.store(false, Ordering::Release);
-        self.requested_mode.store(0, Ordering::Release);
-        self.requested_audio_codec.store(0, Ordering::Release);
-        self.remote_disconnect_requested.store(false, Ordering::Release);
-        self.last_mic_peak_dbfs_x100
-            .store(SILENCE_DBFS_X100, Ordering::Release);
+        reset_per_connection_state(&self.shared_rx_state());
         // Shut down the socket FIRST outside `self.writer` mutex so any blocked write_all()
         // aborts immediately without deadlocking disconnect()!
         if let Ok(mut sh) = self.writer_shutdown.lock() {
-            if let Some(s) = sh.take() {
+            if let Some((_, s)) = sh.take() {
                 s.shutdown_both();
             }
-        }
-        if let Ok(mut enc_guard) = self.audio_encoder.lock() {
-            *enc_guard = None;
         }
         if let Ok(mut guard) = self.writer.lock() {
             guard.take();
@@ -729,8 +839,19 @@ impl CoreSession {
     /// On non-Android targets this falls back to a local TCP listener on
     /// `127.0.0.1:51740` for unit testing.
     pub fn start_usb_listener(&self, device_name: &str) -> Result<(), SessionError> {
+        if let Ok(mut name_g) = self.usb_device_name.lock() {
+            *name_g = device_name.to_string();
+        }
+        // Idempotent: if the USB listener thread is already bound and waiting, do NOT tear it
+        // down or abort an in-progress `adb forward` handshake.
+        if self.usb_listener_active.load(Ordering::Acquire) && !self.is_connected() {
+            return Ok(());
+        }
+
         let gen = self.reset_for_new_session();
-        let dev_name = device_name.to_string();
+        let dev_name_arc = Arc::clone(&self.usb_device_name);
+        let listener_active = Arc::clone(&self.usb_listener_active);
+        let listener_gen = Arc::clone(&self.usb_listener_gen);
 
         #[cfg(target_os = "android")]
         {
@@ -764,6 +885,8 @@ impl CoreSession {
                 }
             };
             listener.set_nonblocking(true)?;
+            listener_gen.store(gen, Ordering::Release);
+            listener_active.store(true, Ordering::Release);
 
             let rx_state = self.shared_rx_state();
             let handshake_seq = Arc::clone(&self.handshake_seq);
@@ -773,17 +896,36 @@ impl CoreSession {
             thread::Builder::new()
                 .name("gubcam-usb-accept".into())
                 .spawn(move || {
+                    let _guard = UsbListenerGuard {
+                        active: listener_active,
+                        listener_gen,
+                        my_gen: gen,
+                    };
                     while rx_state.generation.load(Ordering::Acquire) == gen {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
                                 let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-                                let (mut reader, mut writer) =
-                                    match (stream.try_clone(), stream.try_clone()) {
-                                        (Ok(r), Ok(w)) => (r, w),
-                                        _ => continue,
-                                    };
+                                let (mut reader, mut writer, hs_shutdown) = match (
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                ) {
+                                    (Ok(r), Ok(w), Ok(sh)) => (r, w, StreamShutdown::Unix(sh)),
+                                    _ => continue,
+                                };
+                                // Register pre-handshake shutdown handle so disconnect() can
+                                // immediately interrupt a blocked handshake read.
+                                if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+                                    if let Some((_, prev)) = sh.replace((0, hs_shutdown)) {
+                                        prev.shutdown_both();
+                                    }
+                                }
+                                let dev_name = dev_name_arc
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
 
                                 if perform_handshake_with_seq(
                                     &mut reader,
@@ -805,8 +947,7 @@ impl CoreSession {
                                 audio_seq.store(1, Ordering::Release);
                                 rx_state.control_seq.store(1, Ordering::Release);
                                 rx_state.telemetry_seq.store(1, Ordering::Release);
-                                rx_state.remote_muted.store(false, Ordering::Release);
-                                rx_state.requested_mode.store(0, Ordering::Release);
+                                reset_per_connection_state(&rx_state);
 
                                 if rx_state.generation.load(Ordering::Acquire) != gen {
                                     let _ = stream.shutdown(Shutdown::Both);
@@ -841,8 +982,33 @@ impl CoreSession {
 
         #[cfg(not(target_os = "android"))]
         {
-            let listener = TcpListener::bind(DEFAULT_USB_FALLBACK_ADDR)?;
+            let listener = {
+                let mut bound = None;
+                for attempt in 0..8 {
+                    match TcpListener::bind(DEFAULT_USB_FALLBACK_ADDR) {
+                        Ok(l) => {
+                            bound = Some(l);
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 7 => {
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                        Err(e) => return Err(SessionError::Io(e)),
+                    }
+                }
+                match bound {
+                    Some(l) => l,
+                    None => {
+                        return Err(SessionError::Io(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            "USB fallback listener already in use",
+                        )));
+                    }
+                }
+            };
             listener.set_nonblocking(true)?;
+            listener_gen.store(gen, Ordering::Release);
+            listener_active.store(true, Ordering::Release);
 
             let rx_state = self.shared_rx_state();
             let handshake_seq = Arc::clone(&self.handshake_seq);
@@ -852,6 +1018,11 @@ impl CoreSession {
             thread::Builder::new()
                 .name("gubcam-usb-accept".into())
                 .spawn(move || {
+                    let _guard = UsbListenerGuard {
+                        active: listener_active,
+                        listener_gen,
+                        my_gen: gen,
+                    };
                     while rx_state.generation.load(Ordering::Acquire) == gen {
                         match listener.accept() {
                             Ok((stream, _)) => {
@@ -859,11 +1030,23 @@ impl CoreSession {
                                 let _ = stream.set_nodelay(true);
                                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
                                 let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-                                let (mut reader, mut writer) =
-                                    match (stream.try_clone(), stream.try_clone()) {
-                                        (Ok(r), Ok(w)) => (r, w),
-                                        _ => continue,
-                                    };
+                                let (mut reader, mut writer, hs_shutdown) = match (
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                ) {
+                                    (Ok(r), Ok(w), Ok(sh)) => (r, w, StreamShutdown::Tcp(sh)),
+                                    _ => continue,
+                                };
+                                if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+                                    if let Some((_, prev)) = sh.replace((0, hs_shutdown)) {
+                                        prev.shutdown_both();
+                                    }
+                                }
+                                let dev_name = dev_name_arc
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
 
                                 if perform_handshake_with_seq(
                                     &mut reader,
@@ -885,8 +1068,7 @@ impl CoreSession {
                                 audio_seq.store(1, Ordering::Release);
                                 rx_state.control_seq.store(1, Ordering::Release);
                                 rx_state.telemetry_seq.store(1, Ordering::Release);
-                                rx_state.remote_muted.store(false, Ordering::Release);
-                                rx_state.requested_mode.store(0, Ordering::Release);
+                                reset_per_connection_state(&rx_state);
 
                                 if rx_state.generation.load(Ordering::Acquire) != gen {
                                     let _ = stream.shutdown(Shutdown::Both);
@@ -969,7 +1151,7 @@ impl CoreSession {
         )?;
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -1045,7 +1227,7 @@ impl CoreSession {
         );
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
 
@@ -1172,7 +1354,7 @@ impl CoreSession {
         )?;
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -1281,7 +1463,7 @@ impl CoreSession {
         );
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
 
@@ -1371,7 +1553,7 @@ impl CoreSession {
         )?;
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -1403,7 +1585,7 @@ impl CoreSession {
         )?;
 
         let mut guard = self.writer.lock().map_err(|_| SessionError::NotConnected)?;
-        let Some(active) = guard.as_mut() else {
+        let Some((_, active)) = guard.as_mut() else {
             return Err(SessionError::NotConnected);
         };
         if let Err(e) = active.write_frame_maybe_encrypted(&frame).and_then(|_| {
@@ -1422,12 +1604,15 @@ impl CoreSession {
             conn_gen: Arc::clone(&self.conn_gen),
             writer: Arc::clone(&self.writer),
             writer_shutdown: Arc::clone(&self.writer_shutdown),
+            audio_encoder: Arc::clone(&self.audio_encoder),
             connected: Arc::clone(&self.connected),
             keyframe_requested: Arc::clone(&self.keyframe_requested),
             remote_muted: Arc::clone(&self.remote_muted),
             requested_mode: Arc::clone(&self.requested_mode),
+            pending_mode_requests: Arc::clone(&self.pending_mode_requests),
             requested_audio_codec: Arc::clone(&self.requested_audio_codec),
             remote_disconnect_requested: Arc::clone(&self.remote_disconnect_requested),
+            last_mic_peak_dbfs_x100: Arc::clone(&self.last_mic_peak_dbfs_x100),
             control_seq: Arc::clone(&self.control_seq),
             telemetry_seq: Arc::clone(&self.telemetry_seq),
             pending_scrcpy_events: Arc::clone(&self.pending_scrcpy_events),
@@ -1440,34 +1625,17 @@ impl CoreSession {
     fn reset_for_new_session(&self) -> u64 {
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.conn_gen.fetch_add(1, Ordering::AcqRel);
+        self.usb_listener_active.store(false, Ordering::Release);
         self.connected.store(false, Ordering::Release);
-        self.keyframe_requested.store(false, Ordering::Release);
-        self.remote_muted.store(false, Ordering::Release);
-        self.requested_mode.store(0, Ordering::Release);
-        self.requested_audio_codec.store(0, Ordering::Release);
-        self.remote_disconnect_requested.store(false, Ordering::Release);
-        self.last_mic_peak_dbfs_x100
-            .store(SILENCE_DBFS_X100, Ordering::Release);
         self.handshake_seq.store(1, Ordering::Release);
         self.video_seq.store(1, Ordering::Release);
         self.audio_seq.store(1, Ordering::Release);
         self.control_seq.store(1, Ordering::Release);
         self.telemetry_seq.store(1, Ordering::Release);
-        if let Ok(mut q) = self.pending_scrcpy_events.lock() {
-            q.clear();
-        }
-        if let Ok(mut q) = self.camera_cmd_queue.lock() {
-            q.clear();
-        }
-        if let Ok(mut c) = self.pending_clipboard_rx.lock() {
-            *c = None;
-        }
-        if let Ok(mut enc_guard) = self.audio_encoder.lock() {
-            *enc_guard = None;
-        }
+        reset_per_connection_state(&self.shared_rx_state());
         // Shut down socket outside `self.writer` mutex first to unblock stalled write_all().
         if let Ok(mut sh) = self.writer_shutdown.lock() {
-            if let Some(s) = sh.take() {
+            if let Some((_, s)) = sh.take() {
                 s.shutdown_both();
             }
         }
@@ -1477,12 +1645,19 @@ impl CoreSession {
         gen
     }
 
-    fn mark_disconnected_locked(&self, guard: &mut Option<ActiveWriter>) {
-        self.connected.store(false, Ordering::Release);
-        guard.take();
+    fn mark_disconnected_locked(&self, guard: &mut Option<(u64, ActiveWriter)>) {
+        let Some((failed_conn_gen, _)) = guard.take() else {
+            return;
+        };
+        if self.conn_gen.load(Ordering::Acquire) == failed_conn_gen {
+            self.connected.store(false, Ordering::Release);
+        }
+        // Consistent lock order: `writer` (already held by caller) -> `writer_shutdown`.
         if let Ok(mut sh) = self.writer_shutdown.lock() {
-            if let Some(s) = sh.take() {
-                s.shutdown_both();
+            if sh.as_ref().is_some_and(|(cg, _)| *cg == failed_conn_gen) {
+                if let Some((_, s)) = sh.take() {
+                    s.shutdown_both();
+                }
             }
         }
     }
@@ -1527,30 +1702,29 @@ fn install_stream_shared(
     mut rx_cipher: Option<RxCipher>,
 ) -> u64 {
     let my_conn_gen = rx_state.conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+    // Acquire `writer` then `writer_shutdown` in strict lock order (matching `mark_disconnected_locked`)
+    // so concurrent teardown/reconnect can never deadlock or close a newer session's socket.
+    if let Ok(mut guard) = rx_state.writer.lock() {
         if rx_state.generation.load(Ordering::Acquire) != gen {
             shutdown.shutdown_both();
             return my_conn_gen;
         }
-        if let Some(prev_sh) = sh.replace(shutdown) {
-            prev_sh.shutdown_both();
+        if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
+            if rx_state.generation.load(Ordering::Acquire) != gen {
+                shutdown.shutdown_both();
+                return my_conn_gen;
+            }
+            if let Some((_, prev_sh)) = sh.replace((my_conn_gen, shutdown)) {
+                prev_sh.shutdown_both();
+            }
+            guard.replace((my_conn_gen, active));
+            rx_state.connected.store(true, Ordering::Release);
+        } else {
+            shutdown.shutdown_both();
+            return my_conn_gen;
         }
     } else {
         shutdown.shutdown_both();
-        return my_conn_gen;
-    }
-    if let Ok(mut guard) = rx_state.writer.lock() {
-        if rx_state.generation.load(Ordering::Acquire) != gen {
-            if let Ok(mut sh) = rx_state.writer_shutdown.lock() {
-                if let Some(s) = sh.take() {
-                    s.shutdown_both();
-                }
-            }
-            return my_conn_gen;
-        }
-        guard.replace(active);
-        rx_state.connected.store(true, Ordering::Release);
-    } else {
         return my_conn_gen;
     }
 
@@ -1627,11 +1801,19 @@ fn install_stream_shared(
                         (ChannelId::ClipboardFile, MSG_CLIPBOARD_SET) => {
                             if let Ok(msg) = ClipboardSet::decode(&frame.payload) {
                                 if msg.origin == ClipboardOrigin::Pc {
-                                    let h = clipboard_text_hash(&msg.text);
-                                    if bg.last_clipboard_hash.swap(h, Ordering::AcqRel) != h {
-                                        if let Ok(mut slot) = bg.pending_clipboard_rx.lock() {
-                                            *slot = Some(msg.text);
+                                    if msg.auto_paste {
+                                        // Unified FIFO queue with touch/key/text so rapid A + B
+                                        // pastes execute strictly in order without overwriting A.
+                                        if let Ok(mut q) = bg.pending_scrcpy_events.lock() {
+                                            enqueue_scrcpy_event(
+                                                &mut q,
+                                                core_proto::MSG_CLIPBOARD_SET,
+                                                frame.payload.to_vec(),
+                                                MAX_SCRCPY_EVENT_QUEUE,
+                                            );
                                         }
+                                    } else if let Ok(mut slot) = bg.pending_clipboard_rx.lock() {
+                                        *slot = Some(msg.text);
                                     }
                                 }
                             }
@@ -1667,7 +1849,10 @@ fn install_stream_shared(
                                     &pong,
                                 ) {
                                     if let Ok(mut guard) = bg.writer.lock() {
-                                        if let Some(active) = guard.as_mut() {
+                                        if let Some((cg, active)) = guard.as_mut() {
+                                            if *cg != my_conn_gen {
+                                                break;
+                                            }
                                             if active
                                                 .write_frame_maybe_encrypted(&pong_frame)
                                                 .and_then(|_| {
@@ -1709,36 +1894,46 @@ fn install_stream_shared(
                         }
                         (ChannelId::Control, MSG_SET_OPERATING_MODE_REQ) => {
                             if let Ok(req) = frame.decode_postcard::<SetOperatingModeReq>() {
+                                // Queue for Android to validate permissions before acknowledging.
+                                // Any older unpolled requests are explicitly cancelled (`superseded`).
+                                let mut superseded_ids: Vec<u32> = Vec::new();
+                                if let Ok(mut q) = bg.pending_mode_requests.lock() {
+                                    while let Some((old_id, _)) = q.pop_front() {
+                                        superseded_ids.push(old_id);
+                                    }
+                                    q.push_back((req.request_id, req.target_mode as u8));
+                                }
                                 bg.requested_mode
                                     .store(req.target_mode as u8, Ordering::Release);
-                                let ack = SetOperatingModeAck {
-                                    request_id: req.request_id,
-                                    active_mode: req.target_mode,
-                                    ok: true,
-                                    error: None,
-                                };
-                                let ack_seq = bg.control_seq.fetch_add(1, Ordering::Relaxed);
-                                if let Ok(ack_frame) = Frame::from_postcard(
-                                    ChannelId::Control,
-                                    FrameFlags::NONE,
-                                    MSG_SET_OPERATING_MODE_ACK,
-                                    0,
-                                    ack_seq,
-                                    &ack,
-                                ) {
-                                    if let Ok(mut guard) = bg.writer.lock() {
-                                        if let Some(active) = guard.as_mut() {
-                                            if active
-                                                .write_frame_maybe_encrypted(&ack_frame)
-                                                .and_then(|_| {
-                                                    active
-                                                        .stream
-                                                        .flush()
-                                                        .map_err(core_proto::ProtoError::from)
-                                                })
-                                                .is_err()
-                                            {
-                                                break;
+                                for old_id in superseded_ids {
+                                    let cancel_ack = SetOperatingModeAck {
+                                        request_id: old_id,
+                                        active_mode: req.target_mode,
+                                        ok: false,
+                                        error: Some("superseded".to_string()),
+                                    };
+                                    let ack_seq = bg.control_seq.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(ack_frame) = Frame::from_postcard(
+                                        ChannelId::Control,
+                                        FrameFlags::NONE,
+                                        MSG_SET_OPERATING_MODE_ACK,
+                                        0,
+                                        ack_seq,
+                                        &cancel_ack,
+                                    ) {
+                                        if let Ok(mut guard) = bg.writer.lock() {
+                                            if let Some((cg, active)) = guard.as_mut() {
+                                                if *cg != my_conn_gen {
+                                                    break;
+                                                }
+                                                let _ = active
+                                                    .write_frame_maybe_encrypted(&ack_frame)
+                                                    .and_then(|_| {
+                                                        active
+                                                            .stream
+                                                            .flush()
+                                                            .map_err(core_proto::ProtoError::from)
+                                                    });
                                             }
                                         }
                                     }
@@ -1754,17 +1949,21 @@ fn install_stream_shared(
                 }
             }
 
-            if bg.generation.load(Ordering::Acquire) == gen
-                && bg.conn_gen.load(Ordering::Acquire) == my_conn_gen
-            {
-                bg.connected.store(false, Ordering::Release);
-                if let Ok(mut sh) = bg.writer_shutdown.lock() {
-                    if let Some(s) = sh.take() {
-                        s.shutdown_both();
-                    }
-                }
-                if let Ok(mut guard) = bg.writer.lock() {
+            // Acquire `writer` then `writer_shutdown` in strict lock order and verify `conn_gen`
+            // inside the locks so an exiting RX thread can NEVER tear down a newer session.
+            if let Ok(mut guard) = bg.writer.lock() {
+                if guard.as_ref().is_some_and(|(cg, _)| *cg == my_conn_gen) {
                     guard.take();
+                    if bg.conn_gen.load(Ordering::Acquire) == my_conn_gen {
+                        bg.connected.store(false, Ordering::Release);
+                    }
+                    if let Ok(mut sh) = bg.writer_shutdown.lock() {
+                        if sh.as_ref().is_some_and(|(cg, _)| *cg == my_conn_gen) {
+                            if let Some((_, s)) = sh.take() {
+                                s.shutdown_both();
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -1813,6 +2012,16 @@ fn configure_wifi_video_socket(stream: &TcpStream) {
 #[cfg(not(target_os = "android"))]
 fn configure_wifi_video_socket(_stream: &TcpStream) {}
 
+fn stable_device_uuid() -> String {
+    static DEVICE_UUID: OnceLock<String> = OnceLock::new();
+    DEVICE_UUID
+        .get_or_init(|| {
+            let seed = random_nonce16().unwrap_or_else(|_| make_nonce16());
+            make_device_uuid(&seed)
+        })
+        .clone()
+}
+
 fn perform_handshake_with_seq<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1827,7 +2036,7 @@ fn perform_handshake_with_seq<R: Read, W: Write>(
     } else {
         (make_nonce16(), None)
     };
-    let device_uuid = make_device_uuid(&nonce_c);
+    let device_uuid = stable_device_uuid();
 
     let hello = ClientHello {
         proto_ver: u16::from(PROTOCOL_VERSION),
@@ -1880,7 +2089,7 @@ fn perform_handshake_with_seq<R: Read, W: Write>(
     };
     let auth = ClientAuth {
         auth_proof,
-        initial_mode: OperatingMode::CameraAudio as u8,
+        initial_mode: 0, // Unspecified: Android sends the real mode via MSG_SET_OPERATING_MODE_REQ.
         capabilities_summary: "h264;camera2".to_string(),
     };
     let auth_frame = Frame::from_postcard(
@@ -2002,7 +2211,8 @@ mod tests {
         let f3 = read_enc(sock, &mut rx);
         assert_eq!(f3.header.channel, ChannelId::Handshake);
         assert_eq!(f3.header.msg_type, MSG_CLIENT_AUTH);
-        let _ca: ClientAuth = f3.decode_postcard().expect("decode ClientAuth");
+        let ca: ClientAuth = f3.decode_postcard().expect("decode ClientAuth");
+        assert_eq!(ca.initial_mode, 0, "android-core sends initial_mode=0 until explicit mode req");
 
         let ack = ServerAuthAck {
             status: HandshakeStatus::Ok,
@@ -2294,25 +2504,113 @@ mod tests {
             .expect("send_operating_mode");
 
         let mut got_remote_mute = false;
-        let mut got_mode = 0u8;
+        let mut got_mode_req: Option<(u32, u8)> = None;
         for _ in 0..50 {
             if session.is_remote_muted() {
                 got_remote_mute = true;
             }
-            if got_mode == 0 {
-                got_mode = session.take_requested_mode();
+            if got_mode_req.is_none() {
+                got_mode_req = session.poll_mode_request();
             }
-            if got_remote_mute && got_mode != 0 {
+            if got_remote_mute && got_mode_req.is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         assert!(got_remote_mute, "expected remote_muted to be set");
-        assert_eq!(got_mode, OperatingMode::CameraAudio as u8);
+        let (req_id, target_mode) = got_mode_req.expect("expected queued mode request");
+        assert_eq!(req_id, 77);
+        assert_eq!(target_mode, OperatingMode::CameraAudio as u8);
+        assert_eq!(session.take_requested_mode(), OperatingMode::CameraAudio as u8);
         assert_eq!(session.take_requested_mode(), 0);
+        session
+            .send_operating_mode_ack(req_id, target_mode, true, None)
+            .expect("send_operating_mode_ack");
 
         session.disconnect();
         server.join().expect("server thread finished cleanly");
+    }
+
+    #[test]
+    fn mode_request_waits_for_app_ack_and_cancels_superseded_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let (_ch, mut tx, mut rx) = mock_server_handshake(
+                &mut sock,
+                "00000000-0000-0000-0000-000000000009",
+                "TestPC-D2",
+            );
+
+            // Rapidly send req 11 (CameraAudio) and req 12 (AudioOnly) before app polls.
+            for (req_id, target) in [(11u32, OperatingMode::CameraAudio), (12u32, OperatingMode::AudioOnly)] {
+                let req = SetOperatingModeReq {
+                    request_id: req_id,
+                    target_mode: target,
+                    audio_enabled: true,
+                    video_profile: None,
+                    audio_profile: AudioProfileSpec::default(),
+                };
+                let f = Frame::from_postcard(
+                    ChannelId::Control,
+                    FrameFlags::NONE,
+                    MSG_SET_OPERATING_MODE_REQ,
+                    0,
+                    req_id,
+                    &req,
+                )
+                .unwrap();
+                write_enc(&mut sock, &mut tx, &f);
+            }
+            sock.flush().unwrap();
+
+            // Req 11 must receive an explicit superseded cancellation ack.
+            let ack11: SetOperatingModeAck = read_enc(&mut sock, &mut rx).decode_postcard().unwrap();
+            assert_eq!(ack11.request_id, 11);
+            assert!(!ack11.ok);
+            assert_eq!(ack11.error.as_deref(), Some("superseded"));
+
+            // Req 12 receives app's real rejection (e.g. camera permission denied).
+            let ack12: SetOperatingModeAck = read_enc(&mut sock, &mut rx).decode_postcard().unwrap();
+            assert_eq!(ack12.request_id, 12);
+            assert!(!ack12.ok);
+            assert_eq!(ack12.active_mode, OperatingMode::AudioOnly);
+            assert_eq!(ack12.error.as_deref(), Some("Camera permission denied"));
+        });
+
+        let session = CoreSession::new();
+        session
+            .connect_wifi("127.0.0.1", port, "ModePhone")
+            .expect("connect");
+
+        let mut polled = None;
+        for _ in 0..80 {
+            // Wait slightly so both req 11 and req 12 arrive before polling.
+            thread::sleep(Duration::from_millis(15));
+            if let Some((id, m)) = session.poll_mode_request() {
+                if id == 12 {
+                    polled = Some((id, m));
+                    break;
+                }
+            }
+        }
+        let (req_id, target_mode) = polled.expect("expected req 12");
+        assert_eq!(req_id, 12);
+        assert_eq!(target_mode, OperatingMode::AudioOnly as u8);
+        session
+            .send_operating_mode_ack(
+                req_id,
+                OperatingMode::AudioOnly as u8,
+                false,
+                Some("Camera permission denied"),
+            )
+            .expect("send rejection ack");
+
+        thread::sleep(Duration::from_millis(60));
+        session.disconnect();
+        server.join().unwrap();
     }
 
     #[test]
@@ -2747,5 +3045,289 @@ mod tests {
             );
         }
         assert_eq!(mq.len(), 1);
+    }
+
+    #[test]
+    fn clipboard_auto_paste_fifo_preserves_rapid_pastes_across_64k_boundary() {
+        let mut q: VecDeque<(u16, Vec<u8>)> = VecDeque::new();
+        let make_msg = |seq: u64, fill: char, len: usize| {
+            let text: String = std::iter::repeat_n(fill, len).collect();
+            ClipboardSet {
+                sequence_id: seq,
+                origin: ClipboardOrigin::Pc,
+                auto_paste: true,
+                text,
+            }
+        };
+
+        for (seq, (len_a, len_b)) in [(65_535usize, 65_536usize), (65_536usize, 65_535usize)]
+            .into_iter()
+            .enumerate()
+        {
+            q.clear();
+            let a = make_msg(seq as u64 * 2 + 1, 'A', len_a);
+            let b = make_msg(seq as u64 * 2 + 2, 'B', len_b);
+            enqueue_scrcpy_event(
+                &mut q,
+                core_proto::MSG_CLIPBOARD_SET,
+                a.encode().unwrap().to_vec(),
+                MAX_SCRCPY_EVENT_QUEUE,
+            );
+            enqueue_scrcpy_event(
+                &mut q,
+                core_proto::MSG_CLIPBOARD_SET,
+                b.encode().unwrap().to_vec(),
+                MAX_SCRCPY_EVENT_QUEUE,
+            );
+            assert_eq!(q.len(), 2);
+            let (t1, p1) = q.pop_front().unwrap();
+            let (t2, p2) = q.pop_front().unwrap();
+            assert_eq!(t1, core_proto::MSG_CLIPBOARD_SET);
+            assert_eq!(t2, core_proto::MSG_CLIPBOARD_SET);
+            let d1 = ClipboardSet::decode(&p1).unwrap();
+            let d2 = ClipboardSet::decode(&p2).unwrap();
+            assert!(d1.auto_paste && d2.auto_paste);
+            assert_eq!(d1.text.len(), len_a);
+            assert_eq!(d2.text.len(), len_b);
+            assert!(d1.text.bytes().all(|c| c == b'A'));
+            assert!(d2.text.bytes().all(|c| c == b'B'));
+        }
+    }
+
+    #[test]
+    fn reconnect_increments_conn_gen_and_isolates_stale_session_teardown() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let (s1_done_tx, s1_done_rx) = std::sync::mpsc::channel::<()>();
+        let (s2_ready_tx, s2_ready_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (mut sock1, _) = listener.accept().expect("accept 1");
+            let (_ch1, _tx1, _rx1) =
+                mock_server_handshake(&mut sock1, "00000000-0000-0000-0000-0000000000a1", "Host1");
+
+            // Wait until session 2 is established before tearing down sock1.
+            s2_ready_rx.recv().expect("s2 ready");
+            let _ = sock1.shutdown(Shutdown::Both);
+            drop(sock1);
+            let _ = s1_done_tx.send(());
+
+            let (mut sock2, _) = listener.accept().expect("accept 2");
+            let (_ch2, _tx2, mut rx2) =
+                mock_server_handshake(&mut sock2, "00000000-0000-0000-0000-0000000000a2", "Host2");
+            let cfg_frame = read_enc(&mut sock2, &mut rx2);
+            assert_eq!(cfg_frame.header.channel, ChannelId::Video);
+            assert_eq!(cfg_frame.header.msg_type, MSG_VIDEO_CONFIG);
+        });
+
+        let session = CoreSession::new();
+        let gen0 = session.session_generation();
+        session
+            .connect_wifi("127.0.0.1", port, "ReconnectPhone")
+            .expect("connect 1");
+        let gen1 = session.session_generation();
+        assert!(gen1 > gen0);
+        assert!(session.is_connected());
+
+        // Trigger reconnect while server thread is ready to accept conn 2 AFTER we signal.
+        let _ = s2_ready_tx.send(());
+        s1_done_rx.recv().expect("s1 closed");
+        // Small delay so conn 1's RX thread wakes and executes its teardown block.
+        thread::sleep(Duration::from_millis(60));
+
+        session
+            .connect_wifi("127.0.0.1", port, "ReconnectPhone")
+            .expect("connect 2");
+        let gen2 = session.session_generation();
+        assert!(gen2 > gen1, "conn_gen must advance on reconnect");
+        assert!(session.is_connected());
+
+        // Simulate a stale RX teardown attempt matching gen1: must not affect gen2.
+        {
+            let guard = session.writer.lock().unwrap();
+            assert_eq!(guard.as_ref().map(|(cg, _)| *cg), Some(gen2));
+            assert_ne!(gen1, gen2);
+        }
+
+        // Session 2 must remain fully usable.
+        let csd = [0u8, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E];
+        session
+            .send_video_config(640, 360, 3000, 0, &csd)
+            .expect("session 2 video config");
+
+        thread::sleep(Duration::from_millis(60));
+        session.disconnect();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn interleaved_text_keys_and_clipboard_auto_paste_preserve_strict_fifo() {
+        use core_proto::{KeyAction, KeyCodeEvent, TextInjectEvent, MSG_KEY_CODE, MSG_TEXT_INJECT};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let text_a: String = std::iter::repeat_n('A', 65_535).collect();
+        let text_b: String = std::iter::repeat_n('B', 65_536).collect();
+        let server_a = text_a.clone();
+        let server_b = text_b.clone();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let (_ch, mut tx, _rx) = mock_server_handshake(
+                &mut sock,
+                "00000000-0000-0000-0000-0000000000f0",
+                "TestPC-FIFO",
+            );
+
+            let ev1 = TextInjectEvent { text: "pre".into() };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ScrcpyInput,
+                    FrameFlags::NONE,
+                    MSG_TEXT_INJECT,
+                    0,
+                    1,
+                    ev1.encode().unwrap(),
+                )
+                .unwrap(),
+            );
+
+            let ev2 = ClipboardSet {
+                sequence_id: 1,
+                origin: ClipboardOrigin::Pc,
+                auto_paste: true,
+                text: server_a,
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ClipboardFile,
+                    FrameFlags::NONE,
+                    MSG_CLIPBOARD_SET,
+                    0,
+                    2,
+                    ev2.encode().unwrap(),
+                )
+                .unwrap(),
+            );
+
+            let ev3 = KeyCodeEvent {
+                action: KeyAction::Down,
+                flags: 0,
+                repeat: 0,
+                android_keycode: 66,
+                meta_state: 0,
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ScrcpyInput,
+                    FrameFlags::NONE,
+                    MSG_KEY_CODE,
+                    0,
+                    3,
+                    ev3.encode().to_vec(),
+                )
+                .unwrap(),
+            );
+
+            let ev4 = ClipboardSet {
+                sequence_id: 2,
+                origin: ClipboardOrigin::Pc,
+                auto_paste: true,
+                text: server_b,
+            };
+            write_enc(
+                &mut sock,
+                &mut tx,
+                &Frame::new(
+                    ChannelId::ClipboardFile,
+                    FrameFlags::NONE,
+                    MSG_CLIPBOARD_SET,
+                    0,
+                    4,
+                    ev4.encode().unwrap(),
+                )
+                .unwrap(),
+            );
+            sock.flush().unwrap();
+            thread::sleep(Duration::from_millis(120));
+        });
+
+        let session = CoreSession::new();
+        session
+            .connect_wifi("127.0.0.1", port, "FifoPhone")
+            .expect("connect");
+
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            while let Some(ev) = session.poll_scrcpy_event() {
+                received.push(ev);
+            }
+            if received.len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(received.len(), 4, "expected all 4 interleaved events");
+        assert_eq!(
+            session.take_remote_clipboard_text(),
+            None,
+            "auto_paste clipboard items must stay in unified FIFO queue"
+        );
+
+        assert_eq!(received[0].0, MSG_TEXT_INJECT);
+        assert_eq!(TextInjectEvent::decode(&received[0].1).unwrap().text, "pre");
+
+        assert_eq!(received[1].0, MSG_CLIPBOARD_SET);
+        let c1 = ClipboardSet::decode(&received[1].1).unwrap();
+        assert!(c1.auto_paste);
+        assert_eq!(c1.text.len(), 65_535);
+        assert_eq!(c1.text, text_a);
+
+        assert_eq!(received[2].0, MSG_KEY_CODE);
+        let k = KeyCodeEvent::decode(&received[2].1).unwrap();
+        assert_eq!(k.android_keycode, 66);
+
+        assert_eq!(received[3].0, MSG_CLIPBOARD_SET);
+        let c2 = ClipboardSet::decode(&received[3].1).unwrap();
+        assert!(c2.auto_paste);
+        assert_eq!(c2.text.len(), 65_536);
+        assert_eq!(c2.text, text_b);
+
+        session.disconnect();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn usb_listener_start_is_idempotent() {
+        let session = CoreSession::new();
+        session
+            .start_usb_listener("UsbIdemPhone")
+            .expect("first start_usb_listener");
+        let gen1 = session.generation.load(Ordering::Acquire);
+        let lgen1 = session.usb_listener_gen.load(Ordering::Acquire);
+        assert!(session.usb_listener_active.load(Ordering::Acquire));
+
+        session
+            .start_usb_listener("UsbIdemPhone")
+            .expect("second start_usb_listener must be idempotent");
+        let gen2 = session.generation.load(Ordering::Acquire);
+        let lgen2 = session.usb_listener_gen.load(Ordering::Acquire);
+
+        assert_eq!(gen1, gen2, "idempotent call must not reset session generation");
+        assert_eq!(lgen1, lgen2, "idempotent call must keep existing listener thread");
+        assert!(session.usb_listener_active.load(Ordering::Acquire));
+
+        session.disconnect();
+        thread::sleep(Duration::from_millis(80));
+        assert!(!session.usb_listener_active.load(Ordering::Acquire));
     }
 }

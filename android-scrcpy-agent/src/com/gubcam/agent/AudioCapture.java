@@ -28,7 +28,7 @@ final class AudioCapture {
     private final long sessionStartNs;
     private final OutputStream out;
     private final Object writeLock;
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
     private volatile AudioRecord recorder;
     private int audioSeq = 1;
 
@@ -39,6 +39,7 @@ final class AudioCapture {
     }
 
     void runLoop() {
+        if (stopped.get()) return;
         if (Build.VERSION.SDK_INT < 30) {
             System.out.println("[gubcam-agent] AudioCapture skipped (requires Android 11+ / API 30)");
             return;
@@ -49,15 +50,18 @@ final class AudioCapture {
         int bufSize = Math.max(minBuf, FRAME_BYTES * 8);
 
         recorder = tryOpenRecorder(SOURCE_REMOTE_SUBMIX, bufSize);
-        if (recorder == null) {
+        if (recorder == null && !stopped.get()) {
             recorder = tryOpenRecorder(MediaRecorder.AudioSource.MIC, bufSize);
         }
         if (recorder == null) {
             System.err.println("[gubcam-agent] AudioCapture unavailable on this device; continuing video-only");
             return;
         }
+        if (stopped.get()) {
+            stopAndRelease();
+            return;
+        }
 
-        running.set(true);
         try {
             byte[] cfg = ProtoCodec.encodeAudioConfig(CHANNELS, FRAME_SAMPLES, SAMPLE_RATE);
             synchronized (writeLock) {
@@ -68,7 +72,7 @@ final class AudioCapture {
             recorder.startRecording();
             byte[] pcmBuf = new byte[FRAME_BYTES];
 
-            while (running.get()) {
+            while (!stopped.get()) {
                 int read = recorder.read(pcmBuf, 0, FRAME_BYTES);
                 if (read == 0) {
                     continue;
@@ -86,7 +90,7 @@ final class AudioCapture {
                 }
             }
         } catch (Throwable t) {
-            if (running.get()) {
+            if (!stopped.get()) {
                 System.err.println("[gubcam-agent] AudioCapture error: " + t.getMessage());
             }
         } finally {
@@ -160,7 +164,7 @@ final class AudioCapture {
     }
 
     void stop() {
-        running.set(false);
+        stopped.set(true);
         AudioRecord rec = recorder;
         if (rec != null) {
             try {

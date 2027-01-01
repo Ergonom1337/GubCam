@@ -869,4 +869,66 @@ mod tests {
         drop(producer);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn shm_future_pre_reboot_heartbeat_emits_standby_instead_of_stale_frame() {
+        let path = unique_temp_ring("future_hb_standby");
+        let mut producer = VCamRingProducer::open_or_create(&path).expect("create producer");
+        let consumer = VCamRingConsumer::open_or_create(&path).expect("open consumer");
+
+        let y_src = vec![210u8; 320 * 180];
+        let uv_src = vec![128u8; 320 * 90];
+        producer
+            .write_nv12_frame(320, 180, &y_src, 320, &uv_src, 320, 1000)
+            .expect("write live frame");
+
+        // Simulate a stale heartbeat from a previous Windows boot with higher uptime.
+        producer.set_raw_heartbeat_ms_for_test(u64::MAX / 2);
+
+        let mut out = vec![0u8; 320 * 180 * 3 / 2];
+        let (seq, _, live) = consumer.read_latest_nv12_into(320, 180, &mut out);
+        assert_eq!(seq, 0, "future heartbeat must not return stale frame seq");
+        assert!(!live, "future heartbeat must be treated as offline/standby");
+
+        drop(consumer);
+        drop(producer);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn activate_object_recreates_source_after_direct_shutdown() {
+        let _lock = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = unique_temp_ring("activate_after_shutdown");
+        mf_source::set_test_ring_path_override(Some(path.clone()));
+
+        {
+            let _mf = MfTestGuard::init();
+            let mut factory_raw: *mut c_void = core::ptr::null_mut();
+            let hr = unsafe { DllGetClassObject(&VCAM_CLSID, &IClassFactory::IID, &mut factory_raw) };
+            assert!(hr.is_ok(), "DllGetClassObject failed: {hr:?}");
+            let factory: IClassFactory = unsafe { IClassFactory::from_raw(factory_raw) };
+            let activate: IMFActivate =
+                unsafe { factory.CreateInstance(None).expect("CreateInstance IMFActivate") };
+
+            let src1: IMFMediaSource =
+                unsafe { activate.ActivateObject().expect("ActivateObject #1") };
+            unsafe { src1.Shutdown().expect("direct Shutdown on source #1") };
+            drop(src1);
+
+            // Second ActivateObject on the same IMFActivate must return a fresh live source.
+            let src2: IMFMediaSource =
+                unsafe { activate.ActivateObject().expect("ActivateObject #2") };
+            let chars = unsafe { src2.GetCharacteristics().expect("src2 must be alive") };
+            assert!(chars != 0);
+            unsafe {
+                let _ = activate.ShutdownObject();
+            }
+            drop(src2);
+            drop(activate);
+            drop(factory);
+        }
+
+        mf_source::set_test_ring_path_override(None);
+        let _ = std::fs::remove_file(&path);
+    }
 }

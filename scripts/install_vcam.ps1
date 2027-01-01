@@ -25,6 +25,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Re-launch under 64-bit PowerShell when invoked from a 32-bit host so COM/registry target 64-bit view.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $sysNativePs = Join-Path $env:WINDIR "SysNative\WindowsPowerShell\v1.0\powershell.exe"
+    $fwdArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if (-not [string]::IsNullOrWhiteSpace($DllPath)) {
+        $fwdArgs += @("-DllPath", $DllPath)
+    }
+    if ($SystemData) {
+        $fwdArgs += "-SystemData"
+    }
+    & $sysNativePs @fwdArgs
+    exit $LASTEXITCODE
+}
+
 $Clsid = "{D8B5E7A1-4C3F-4E9A-9B2D-7F1C6A8E5D01}"
 $RegSubkey = "HKLM:\SOFTWARE\GubCam\VCam"
 $ClsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
@@ -79,7 +93,10 @@ if ($env:USERPROFILE -and $resolvedDll.StartsWith($env:USERPROFILE, [StringCompa
 }
 
 # Prepare shared IPC folder and vcam_ring.shm
-if ($SystemData) {
+$useSystemData = $SystemData -or
+    (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles) -and $resolvedDll.StartsWith($env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase)) -or
+    (-not (Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml") -PathType Leaf))
+if ($useSystemData) {
     $ipcDir = Join-Path $env:ProgramData "GubCam\ipc"
 } else {
     $ipcDir = Join-Path $repoRoot ".local_env\ipc"
@@ -113,7 +130,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-if ($SystemData) {
+if ($useSystemData) {
     $parentDataDir = Join-Path $env:ProgramData "GubCam"
     if (Test-Path -LiteralPath $parentDataDir -PathType Container) {
         & icacls.exe "$parentDataDir" /grant "*S-1-5-19:(RX)" "*S-1-15-2-1:(RX)" | Out-Host
@@ -160,7 +177,7 @@ if (-not (Test-Path -Path $InprocKey)) {
     exit 1
 }
 
-if ($SystemData -and (Test-Path -Path "HKLM:\SOFTWARE\GubCam\Installer")) {
+if ($useSystemData -and (Test-Path -Path "HKLM:\SOFTWARE\GubCam\Installer")) {
     New-ItemProperty -Path "HKLM:\SOFTWARE\GubCam\Installer" -Name "VCamInstalled" -Value 1 -PropertyType DWord -Force | Out-Null
 }
 

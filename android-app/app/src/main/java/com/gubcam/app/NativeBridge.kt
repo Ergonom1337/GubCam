@@ -98,6 +98,17 @@ object NativeBridge {
     external fun takeRequestedMode(): Int
 
     @JvmStatic
+    external fun pollModeRequest(): String
+
+    @JvmStatic
+    external fun sendOperatingModeAck(
+        requestId: Long,
+        activeMode: Int,
+        ok: Boolean,
+        error: String,
+    ): Boolean
+
+    @JvmStatic
     external fun takeRequestedAudioCodec(): Int
 
     @JvmStatic

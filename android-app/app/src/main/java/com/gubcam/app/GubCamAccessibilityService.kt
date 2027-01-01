@@ -2,6 +2,8 @@ package com.gubcam.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
@@ -58,6 +60,9 @@ class GubCamAccessibilityService : AccessibilityService() {
     private var liveStroke: GestureDescription.StrokeDescription? = null
     private var liveStrokeGen: Long = 0L
     private var strokeInFlight: Boolean = false
+    private var liftInFlight: Boolean = false
+    private var pendingDownAfterLift: Pair<Float, Float>? = null
+    private var pendingDownAfterLiftUp: Boolean = false
     private var pointerDown: Boolean = false
     private var pendingUp: Boolean = false
     private var hasPendingMove: Boolean = false
@@ -141,6 +146,32 @@ class GubCamAccessibilityService : AccessibilityService() {
             0x0403 -> handleKeyCode(payload)
             0x0404 -> handleText(payload)
             0x0405 -> handleSystemControl(payload)
+            0x0601 -> handleClipboardSet(payload)
+        }
+    }
+
+    private fun handleClipboardSet(payload: ByteArray) {
+        // Wire layout (core-proto::scrcpy::ClipboardSet):
+        // seq(8B LE), origin(1B), auto_paste(1B), reserved(2B), utf8_len(4B LE), utf8_bytes
+        if (payload.size < 16) return
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        bb.long // sequence_id
+        val origin = bb.get().toInt() and 0xFF
+        val autoPaste = bb.get().toInt() and 0xFF
+        bb.short // reserved
+        val len = bb.int
+        if (origin != 0 || len < 0 || len > 256 * 1024 || payload.size < 16 + len) return
+        val text = String(payload, 16, len, Charsets.UTF_8)
+        if (text.isEmpty()) return
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("gubcam", text))
+        } catch (_: Throwable) {}
+        if (autoPaste != 0) {
+            val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isEditable) {
+                insertTextAtCursor(focused, text)
+            }
         }
     }
 
@@ -157,6 +188,9 @@ class GubCamAccessibilityService : AccessibilityService() {
         liveStrokeGen++
         liveStroke = null
         strokeInFlight = false
+        liftInFlight = false
+        pendingDownAfterLift = null
+        pendingDownAfterLiftUp = false
         pointerDown = false
         pendingUp = false
         hasPendingMove = false
@@ -215,12 +249,14 @@ class GubCamAccessibilityService : AccessibilityService() {
             dispatchLiveStroke(next, gen, expectContinuation = true)
         } else {
             liveStrokeGen++
+            val liftGen = liveStrokeGen
             liveStroke = null
             strokeInFlight = false
+            liftInFlight = true
             pointerDown = false
             pendingUp = false
             hasPendingMove = false
-            dispatchLiveStroke(next, gen, expectContinuation = false)
+            dispatchLiveStroke(next, liftGen, expectContinuation = false)
         }
     }
 
@@ -244,15 +280,48 @@ class GubCamAccessibilityService : AccessibilityService() {
                 }
             }
         } else {
-            null
+            object : GestureResultCallback() {
+                private fun finishLift() {
+                    if (gen != liveStrokeGen) return
+                    liftInFlight = false
+                    val nextDown = pendingDownAfterLift
+                    val queuedUp = pendingDownAfterLiftUp
+                    pendingDownAfterLift = null
+                    pendingDownAfterLiftUp = false
+                    if (nextDown != null) {
+                        startLiveStroke(nextDown.first, nextDown.second)
+                        if (queuedUp) {
+                            pendingUp = true
+                            if (!strokeInFlight) {
+                                pumpLiveStroke()
+                            }
+                        }
+                    }
+                }
+
+                override fun onCompleted(gestureDescription: GestureDescription?) = finishLift()
+                override fun onCancelled(gestureDescription: GestureDescription?) = finishLift()
+            }
         }
         val ok = try {
             dispatchGesture(gesture, cb, null)
         } catch (_: Throwable) {
             false
         }
-        if (!ok && expectContinuation && gen == liveStrokeGen) {
-            resetLiveStrokeState()
+        if (!ok && gen == liveStrokeGen) {
+            if (expectContinuation) {
+                resetLiveStrokeState()
+            } else {
+                liftInFlight = false
+                val nextDown = pendingDownAfterLift
+                val queuedUp = pendingDownAfterLiftUp
+                pendingDownAfterLift = null
+                pendingDownAfterLiftUp = false
+                if (nextDown != null) {
+                    startLiveStroke(nextDown.first, nextDown.second)
+                    if (queuedUp) pendingUp = true
+                }
+            }
         }
     }
 
@@ -294,9 +363,29 @@ class GubCamAccessibilityService : AccessibilityService() {
 
         when (action) {
             0 -> { // Down
+                // Wait for any in-flight lift (ACTION_UP) to finish before starting a new stroke
+                // so fast double-taps never cancel the first tap's lift!
+                if (liftInFlight) {
+                    downNormX = nx
+                    downNormY = ny
+                    lastDownTimeMs = System.currentTimeMillis()
+                    pendingDownAfterLift = x to y
+                    pendingDownAfterLiftUp = false
+                    pointerDown = true
+                    edgeHoldMode = false
+                    return
+                }
                 // Lift any lingering stroke before starting a new gesture.
                 if (liveStroke != null && !strokeInFlight) {
                     dispatchLiveContinuation(strokeEndX, strokeEndY, 10L, willContinue = false)
+                    downNormX = nx
+                    downNormY = ny
+                    lastDownTimeMs = System.currentTimeMillis()
+                    pendingDownAfterLift = x to y
+                    pendingDownAfterLiftUp = false
+                    pointerDown = true
+                    edgeHoldMode = false
+                    return
                 } else {
                     resetLiveStrokeState()
                 }
@@ -335,7 +424,12 @@ class GubCamAccessibilityService : AccessibilityService() {
                 }
             }
             1 -> { // Up
-                lastInjectedText = ""
+                if (liftInFlight && pendingDownAfterLift != null) {
+                    pendingDownAfterLift = x to y
+                    pendingDownAfterLiftUp = true
+                    pointerDown = false
+                    return
+                }
                 if (edgeHoldMode) {
                     edgeHoldMode = false
                     pointerDown = false
@@ -739,7 +833,9 @@ class GubCamAccessibilityService : AccessibilityService() {
                         lastInjectedText = ""
                         return
                     }
-                    insertTextAtCursor(focused, "\n")
+                    if (focused.isEditable) {
+                        insertTextAtCursor(focused, "\n")
+                    }
                 } else {
                     // Single-line field (Search/URL/Login): always submit via IME Enter first
                     // so Enter never clicks a Send button belonging to another form.
@@ -757,7 +853,9 @@ class GubCamAccessibilityService : AccessibilityService() {
                         lastInjectedText = ""
                         return
                     }
-                    insertTextAtCursor(focused, "\n")
+                    if (focused.isEditable) {
+                        insertTextAtCursor(focused, "\n")
+                    }
                 }
             }
             19, 20, 21, 22, 122, 123 -> {                      // Arrows + Home/End
@@ -766,11 +864,14 @@ class GubCamAccessibilityService : AccessibilityService() {
             }
             67 -> {                                            // KEYCODE_DEL (Backspace)
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+                if (!focused.isEditable) return
                 val cur = getEditableText(focused)
                 if (cur.isEmpty()) return
-                val selStart = focused.textSelectionStart
-                val selEnd = focused.textSelectionEnd
-                if (!focused.isPassword && selStart in 0..cur.length && selEnd in 0..cur.length) {
+                val rawStart = focused.textSelectionStart
+                val rawEnd = focused.textSelectionEnd
+                if (!focused.isPassword && rawStart in 0..cur.length && rawEnd in 0..cur.length) {
+                    val selStart = snapToCodePointBoundary(cur, rawStart)
+                    val selEnd = snapToCodePointBoundary(cur, rawEnd)
                     val start = minOf(selStart, selEnd)
                     val end = maxOf(selStart, selEnd)
                     if (end > start) {
@@ -778,23 +879,26 @@ class GubCamAccessibilityService : AccessibilityService() {
                         setNodeTextAndCursor(focused, updated, start)
                     } else if (start > 0) {
                         val cp = Character.codePointBefore(cur, start)
-                        val delStart = (start - Character.charCount(cp)).coerceAtLeast(0)
+                        val delStart = snapToCodePointBoundary(cur, start - Character.charCount(cp))
                         val updated = cur.removeRange(delStart, start)
                         setNodeTextAndCursor(focused, updated, delStart)
                     }
                 } else {
                     val cp = Character.codePointBefore(cur, cur.length)
-                    val delStart = (cur.length - Character.charCount(cp)).coerceAtLeast(0)
+                    val delStart = snapToCodePointBoundary(cur, cur.length - Character.charCount(cp))
                     setNodeTextAndCursor(focused, cur.substring(0, delStart), delStart)
                 }
             }
             112 -> {                                           // KEYCODE_FORWARD_DEL (Delete)
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+                if (!focused.isEditable) return
                 val cur = getEditableText(focused)
                 if (cur.isEmpty()) return
-                val selStart = focused.textSelectionStart
-                val selEnd = focused.textSelectionEnd
-                if (!focused.isPassword && selStart in 0..cur.length && selEnd in 0..cur.length) {
+                val rawStart = focused.textSelectionStart
+                val rawEnd = focused.textSelectionEnd
+                if (!focused.isPassword && rawStart in 0..cur.length && rawEnd in 0..cur.length) {
+                    val selStart = snapToCodePointBoundary(cur, rawStart)
+                    val selEnd = snapToCodePointBoundary(cur, rawEnd)
                     val start = minOf(selStart, selEnd)
                     val end = maxOf(selStart, selEnd)
                     if (end > start) {
@@ -802,7 +906,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                         setNodeTextAndCursor(focused, updated, start)
                     } else if (start < cur.length) {
                         val cp = Character.codePointAt(cur, start)
-                        val delEnd = (start + Character.charCount(cp)).coerceAtMost(cur.length)
+                        val delEnd = snapToCodePointBoundary(cur, start + Character.charCount(cp))
                         val updated = cur.removeRange(start, delEnd)
                         setNodeTextAndCursor(focused, updated, start)
                     }
@@ -818,6 +922,7 @@ class GubCamAccessibilityService : AccessibilityService() {
         if (payload.size < 2 + len) return
         val text = String(payload, 2, len, Charsets.UTF_8)
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        if (!focused.isEditable) return
         insertTextAtCursor(focused, text)
     }
 

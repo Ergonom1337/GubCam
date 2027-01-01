@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.1.3] — 2027-01-02
+
+### 🇷🇺 Русский
+
+Крупное обновление стабильности и надёжности по итогам глубокого аудита и комплексного тестирования Windows-хоста, Android-приложения, виртуальной камеры, аудиоконвейера, `scrcpy`-агента и установщика.
+
+- **Камера и превью (Android и Windows):**
+  - устранена кратковременная чёрная вспышка превью камеры при повороте на 90°/270° за счёт постоянного `TextureView` без пересоздания сессии Camera2;
+  - улучшены синхронизация состояния камеры (фонарик, кодек HEVC/H.264, поворот/зеркало), точность фокуса по клику при любом соотношении сторон, повороте и обрезке, а также работа Freeze Frame и Privacy Shield.
+- **Виртуальная камера и декодирование видео:**
+  - повышена отказоустойчивость `windows_vcam.dll` (безопасное пересоздание после отключения, корректная обработка системных часов и проверка границ разделяемой памяти);
+  - улучшено восстановление аппаратного декодера Media Foundation (D3D11VA) и OpenH264 при сетевых сбоях и смене формата, выровнены метки времени кадров.
+- **Звук и аудиорежим:**
+  - исправлен жизненный цикл фонового микрофона в USB-режиме «Только звук»: служба не захватывает микрофон до подключения ПК, автоматически запускается при соединении и сама останавливается после отключения хоста;
+  - исправлены закрытие Noise Gate при низких порогах VAD, плавное приглушение при удалённом Mute, резервная инициализация WASAPI и порядок освобождения аудиоресурсов на Android.
+- **Экран, ввод и буфер обмена:**
+  - устранены двойные срабатывания касаний по Wi-Fi, залипание модификаторов клавиатуры и обрывы быстрой подряд вставки из буфера обмена (включая тексты больше 64 КБ);
+  - повышена надёжность USB `scrcpy`-агента (чистое завершение, гарантированное восстановление настроек экрана и изоляция портов) и точность ввода в окне захвата (Clean Feed).
+- **Сеть, безопасность и установщик:**
+  - закрыты гонки переподключения, ложные разрывы активных сессий и кратковременное мигание режима при старте; переключение режимов теперь корректно подтверждается после проверки разрешений на Android;
+  - усилена безопасность скриптов установки и удаления (NSIS, PowerShell VCam-скрипты) и исправлена классификация встроенного loopback-теста.
+
+### 🇬🇧 English
+
+Major stability and reliability release following a deep codebase audit and end-to-end QA across the Windows host, Android app, Virtual Camera, audio DSP pipeline, `scrcpy` agent, and installer.
+
+- **Camera & Preview (Android and Windows):**
+  - eliminated the brief black preview flash when rotating video 90°/270° by keeping a single persistent `TextureView` without recreating the Camera2 session;
+  - improved camera state synchronization (torch, HEVC/H.264 codec, rotation/mirror), tap-to-focus coordinate accuracy across all rotation, mirror, and aspect-ratio crop combinations, as well as Freeze Frame and Privacy Shield transitions.
+- **Virtual Camera & Video Decoding:**
+  - hardened `windows_vcam.dll` stability (safe re-activation after shutdown, monotonic clock handling, and shared-memory bounds checks);
+  - improved Media Foundation (D3D11VA) and OpenH264 decoder recovery on stream errors and format changes with accurate frame timestamps.
+- **Audio & Audio-Only Mode:**
+  - fixed USB Audio-Only foreground service lifecycle on Android: the microphone service no longer runs while waiting for a PC connection, auto-starts when connected, and automatically stops when the host disconnects;
+  - fixed Noise Gate closing at low VAD thresholds, smooth DSP draining on remote mute, WASAPI fallback initialization, and clean audio teardown order on Android.
+- **Screen Mirroring, Input & Clipboard:**
+  - fixed Wi-Fi touch double-taps, stuck keyboard modifiers, and ordering of rapid clipboard auto-pastes (including payloads over 64 KB);
+  - hardened USB `scrcpy` agent cleanup (guaranteed display setting restoration and clean shutdown) and improved pointer clamping in Clean Feed.
+- **Networking, Security & Installer:**
+  - resolved reconnect/teardown race conditions and initial mode flicker; remote mode switches now wait for Android permission checks before acknowledging;
+  - hardened NSIS installer and PowerShell Virtual Camera scripts, and fixed built-in loopback test transport classification.
+
 ## [0.1.2] — 2026-12-30
 
 ### 🇷🇺 Русский

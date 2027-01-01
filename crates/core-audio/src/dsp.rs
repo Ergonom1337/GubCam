@@ -264,7 +264,7 @@ impl AudioDspChain {
         }
 
         let open_threshold = self.config.vad_threshold;
-        let close_threshold = (open_threshold - GATE_HYSTERESIS).max(0.0);
+        let close_threshold = (open_threshold - GATE_HYSTERESIS).max(open_threshold * 0.5);
         let target_gain = db_to_linear(self.config.gain_db);
         let target_mute = if self.config.muted { 0.0 } else { 1.0 };
         let mut clipped = false;

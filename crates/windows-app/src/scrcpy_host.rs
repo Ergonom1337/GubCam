@@ -313,18 +313,33 @@ pub fn read_clipboard_text() -> Option<String> {
         let result = if ptr.is_null() {
             None
         } else {
+            // Allow scanning up to MAX_CLIPBOARD_BYTES + 1 UTF-16 code units so full 256 KiB
+            // ASCII payloads pass intact while oversized payloads still trigger the sender's
+            // size check instead of silently truncating at 131,072 code units.
+            let max_scan = core_proto::MAX_CLIPBOARD_BYTES + 1;
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 131_072 {
+            while *ptr.add(len) != 0 && len < max_scan {
                 len += 1;
             }
+            let truncated = len == max_scan && *ptr.add(len) != 0;
             let slice = core::slice::from_raw_parts(ptr, len);
-            let s = String::from_utf16_lossy(slice);
+            let s = decode_clipboard_utf16_bounded(slice, truncated);
             let _ = GlobalUnlock(hmem);
             Some(s)
         };
         let _ = CloseClipboard();
         result
     }
+}
+
+pub(crate) fn decode_clipboard_utf16_bounded(units: &[u16], truncated_at_cap: bool) -> String {
+    let mut end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    // Never leave a dangling UTF-16 high surrogate when truncated at the scan boundary.
+    if truncated_at_cap && end == units.len() && end > 0 && (0xD800..=0xDBFF).contains(&units[end - 1])
+    {
+        end -= 1;
+    }
+    String::from_utf16_lossy(&units[..end])
 }
 
 /// Writes UTF-8 text into the Windows clipboard as `CF_UNICODETEXT`.
@@ -1190,5 +1205,31 @@ mod tests {
     fn touch_pointer_constants_match_protocol() {
         assert_eq!(POINTER_ID_MOUSE, -1);
         assert_eq!(POINTER_ID_VIRTUAL_FINGER, -2);
+    }
+
+    #[test]
+    fn clipboard_utf16_reader_handles_256k_and_surrogate_boundaries() {
+        let ascii_200k = vec![b'a' as u16; 200_000];
+        let s200 = decode_clipboard_utf16_bounded(&ascii_200k, false);
+        assert_eq!(s200.len(), 200_000);
+
+        let ascii_256k = vec![b'z' as u16; core_proto::MAX_CLIPBOARD_BYTES];
+        let s256 = decode_clipboard_utf16_bounded(&ascii_256k, false);
+        assert_eq!(s256.len(), core_proto::MAX_CLIPBOARD_BYTES);
+
+        // Emoji straddling old 131,072 boundary must decode cleanly with zero U+FFFD.
+        let mut with_emoji = vec![b'x' as u16; 131_071];
+        let emoji_u16: Vec<u16> = "🌍".encode_utf16().collect();
+        with_emoji.extend_from_slice(&emoji_u16);
+        let decoded = decode_clipboard_utf16_bounded(&with_emoji, false);
+        assert!(decoded.ends_with('🌍'));
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // Dangling high surrogate at truncation cap must be dropped cleanly instead of U+FFFD.
+        let mut truncated = vec![b'y' as u16; 16];
+        truncated.push(emoji_u16[0]);
+        let safe = decode_clipboard_utf16_bounded(&truncated, true);
+        assert_eq!(safe.len(), 16);
+        assert!(!safe.contains('\u{FFFD}'));
     }
 }

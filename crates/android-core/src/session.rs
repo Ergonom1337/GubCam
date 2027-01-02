@@ -982,10 +982,15 @@ impl CoreSession {
 
         #[cfg(not(target_os = "android"))]
         {
+            let bind_addr = if cfg!(test) {
+                "127.0.0.1:0"
+            } else {
+                DEFAULT_USB_FALLBACK_ADDR
+            };
             let listener = {
                 let mut bound = None;
                 for attempt in 0..8 {
-                    match TcpListener::bind(DEFAULT_USB_FALLBACK_ADDR) {
+                    match TcpListener::bind(bind_addr) {
                         Ok(l) => {
                             bound = Some(l);
                             break;

@@ -232,6 +232,7 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var capsSentForConn: Boolean = false
     private var audioServiceStartAttemptedForConn: Boolean = false
+    private var pendingScreenModeAckReqId: Long? = null
     private var lastClipboardText: String = ""
     // Remember user's preferred format separately from per-lens clamped format so switching
     // Main (60 FPS) -> 30-FPS lens -> Main restores 60 FPS automatically.
@@ -351,6 +352,17 @@ class MainActivity : ComponentActivity() {
                             screenStreamer = streamer
                             streamer.start(enableInternalAudio = true)
                             modeBeforeScreenPrompt = null
+                            pendingScreenModeAckReqId?.let { ackId ->
+                                pendingScreenModeAckReqId = null
+                                runIo {
+                                    NativeBridge.sendOperatingModeAck(
+                                        ackId,
+                                        StreamOperatingMode.SCREEN_MIRROR.protocolMode,
+                                        true,
+                                        "",
+                                    )
+                                }
+                            }
                             mainHandler.removeCallbacks(scrcpyInputPollRunnable)
                             mainHandler.postDelayed(scrcpyInputPollRunnable, 8L)
                         } else {
@@ -409,12 +421,34 @@ class MainActivity : ComponentActivity() {
 
     private fun handleScreenProjectionAborted(errorMessage: String) {
         val prev = modeBeforeScreenPrompt
+        val deferredAckId = pendingScreenModeAckReqId
         modeBeforeScreenPrompt = null
+        pendingScreenModeAckReqId = null
         mainHandler.removeCallbacks(scrcpyInputPollRunnable)
         if (prev != null && prev != StreamOperatingMode.SCREEN_MIRROR && uiState.isStreaming) {
-            applyOperatingMode(prev, notifyHost = true)
+            applyOperatingMode(prev, notifyHost = deferredAckId == null)
+            if (deferredAckId != null) {
+                runIo {
+                    NativeBridge.sendOperatingModeAck(
+                        deferredAckId,
+                        uiState.operatingMode.protocolMode,
+                        false,
+                        errorMessage,
+                    )
+                }
+            }
             uiState = uiState.copy(errorText = errorMessage)
         } else {
+            if (deferredAckId != null) {
+                runIo {
+                    NativeBridge.sendOperatingModeAck(
+                        deferredAckId,
+                        (prev ?: uiState.operatingMode).protocolMode,
+                        false,
+                        errorMessage,
+                    )
+                }
+            }
             stopStreaming()
             uiState = uiState.copy(errorText = errorMessage)
         }
@@ -485,7 +519,21 @@ class MainActivity : ComponentActivity() {
                     }
                     val (ok, errMsg) = applyOperatingMode(targetMode, notifyHost = false)
                     val activeCode = uiState.operatingMode.protocolMode
-                    runIo { NativeBridge.sendOperatingModeAck(reqId, activeCode, ok, errMsg) }
+                    if (ok &&
+                        targetMode == StreamOperatingMode.SCREEN_MIRROR &&
+                        mediaProjectionPromptPending
+                    ) {
+                        pendingScreenModeAckReqId?.let { oldId ->
+                            runIo { NativeBridge.sendOperatingModeAck(oldId, activeCode, false, "superseded") }
+                        }
+                        pendingScreenModeAckReqId = reqId
+                    } else {
+                        pendingScreenModeAckReqId?.let { oldId ->
+                            pendingScreenModeAckReqId = null
+                            runIo { NativeBridge.sendOperatingModeAck(oldId, activeCode, false, "superseded") }
+                        }
+                        runIo { NativeBridge.sendOperatingModeAck(reqId, activeCode, ok, errMsg) }
+                    }
                 }
                 if (uiState.operatingMode == StreamOperatingMode.CAMERA_AUDIO && cameraStreamer == null) {
                     activatePipelinesForMode(StreamOperatingMode.CAMERA_AUDIO)
@@ -540,15 +588,7 @@ class MainActivity : ComponentActivity() {
                                 return@execute
                             }
                             val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-                            val port = parsePortOrError(uiState.hostPort)
-                            if (port == null) {
-                                mainHandler.post {
-                                    reconnecting.set(false)
-                                    stopStreaming()
-                                    uiState = uiState.copy(errorText = currentStrings().errInvalidAddress)
-                                }
-                                return@execute
-                            }
+                            val port = parsePortOrError(uiState.hostPort) ?: DEFAULT_PORT
                             // Probe TCP reachability in Java BEFORE calling NativeBridge.connectWifi()
                             // so failed probes never reset/destroy an active USB abstract listener (EADDRINUSE).
                             val reachable = try {
@@ -1325,13 +1365,13 @@ class MainActivity : ComponentActivity() {
     private fun handleQrPairConfig(config: QrPairConfig) {
         if (config.ips.isEmpty()) return
         val firstIp = config.ips.first()
-        pendingPairIps = config.ips
-        pendingPairPort = config.port
-        pendingPairToken = config.token
         val wasActive = uiState.isStreaming || uiState.isConnecting
         if (wasActive) {
             stopStreaming()
         }
+        pendingPairIps = config.ips
+        pendingPairPort = config.port
+        pendingPairToken = config.token
         uiState = uiState.copy(
             transport = TransportMode.WIFI_TCP,
             audioCodec = AudioCodecOption.OPUS_10MS,
@@ -1480,7 +1520,11 @@ class MainActivity : ComponentActivity() {
         }
 
         val transport = uiState.transport
-        val port = if (pendingPairIps.isNotEmpty()) pendingPairPort else parsePortOrError(uiState.hostPort)
+        val port = when {
+            pendingPairIps.isNotEmpty() -> pendingPairPort
+            transport == TransportMode.USB_ADB -> parsePortOrError(uiState.hostPort) ?: DEFAULT_PORT
+            else -> parsePortOrError(uiState.hostPort)
+        }
         val candidates = if (pendingPairIps.isNotEmpty()) {
             pendingPairIps.also { pendingPairIps = emptyList() }
         } else {
@@ -1778,6 +1822,12 @@ class MainActivity : ComponentActivity() {
             modeBeforeScreenPrompt = prevMode
         } else {
             modeBeforeScreenPrompt = null
+            if (notifyHost) {
+                pendingScreenModeAckReqId?.let { oldId ->
+                    pendingScreenModeAckReqId = null
+                    runIo { NativeBridge.sendOperatingModeAck(oldId, mode.protocolMode, false, "cancelled") }
+                }
+            }
         }
         uiState = uiState.copy(operatingMode = mode, errorText = null)
         if (mode == StreamOperatingMode.SCREEN_MIRROR) {
@@ -1946,6 +1996,7 @@ class MainActivity : ComponentActivity() {
         mediaProjectionPromptPending = false
         screenProjectionNeedsRestart = false
         modeBeforeScreenPrompt = null
+        pendingScreenModeAckReqId = null
         usbScrcpyHandoffPending = false
         mainHandler.removeCallbacks(usbScrcpyHandoffTimeoutRunnable)
         mainHandler.removeCallbacks(exitExternalScrcpyTimeoutRunnable)

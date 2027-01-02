@@ -40,12 +40,23 @@ class GubCamAccessibilityService : AccessibilityService() {
         @Volatile
         var onConnectionChanged: ((Boolean) -> Unit)? = null
 
+        internal const val CLIPBOARD_ORIGIN_PC = 1
+        private const val MAX_CLIPBOARD_BYTES = 256 * 1024
         private const val META_SHIFT_ON = 0x01
         private const val META_CTRL_ON = 0x1000
         private const val LIVE_SEGMENT_MS = 20L
         private const val LIVE_KEEPALIVE_DELAY_MS = 120L
         private const val MAX_LIVE_KEEPALIVE_TICKS = 250 // ~30s safety cap against stuck holds
+        private const val MAX_PENDING_GESTURES = 16
     }
+
+    private data class PendingGesture(
+        val startX: Float,
+        val startY: Float,
+        var endX: Float = startX,
+        var endY: Float = startY,
+        var upReceived: Boolean = false,
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -61,8 +72,7 @@ class GubCamAccessibilityService : AccessibilityService() {
     private var liveStrokeGen: Long = 0L
     private var strokeInFlight: Boolean = false
     private var liftInFlight: Boolean = false
-    private var pendingDownAfterLift: Pair<Float, Float>? = null
-    private var pendingDownAfterLiftUp: Boolean = false
+    private val pendingGestures = ArrayDeque<PendingGesture>(8)
     private var pointerDown: Boolean = false
     private var pendingUp: Boolean = false
     private var hasPendingMove: Boolean = false
@@ -100,6 +110,7 @@ class GubCamAccessibilityService : AccessibilityService() {
     fun cancelActiveTouch() {
         mainHandler.post {
             mainHandler.removeCallbacks(keepAliveRunnable)
+            pendingGestures.clear()
             if (edgeHoldMode) {
                 resetLiveStrokeState()
             } else if (liveStroke != null) {
@@ -160,7 +171,7 @@ class GubCamAccessibilityService : AccessibilityService() {
         val autoPaste = bb.get().toInt() and 0xFF
         bb.short // reserved
         val len = bb.int
-        if (origin != 0 || len < 0 || len > 256 * 1024 || payload.size < 16 + len) return
+        if (origin != CLIPBOARD_ORIGIN_PC || len < 0 || len > MAX_CLIPBOARD_BYTES || payload.size < 16 + len) return
         val text = String(payload, 16, len, Charsets.UTF_8)
         if (text.isEmpty()) return
         try {
@@ -189,14 +200,31 @@ class GubCamAccessibilityService : AccessibilityService() {
         liveStroke = null
         strokeInFlight = false
         liftInFlight = false
-        pendingDownAfterLift = null
-        pendingDownAfterLiftUp = false
+        pendingGestures.clear()
         pointerDown = false
         pendingUp = false
         hasPendingMove = false
         keepAliveTicks = 0
         edgeHoldMode = false
         gesturePoints.clear()
+    }
+
+    private fun drainNextPendingGesture() {
+        val next = pendingGestures.removeFirstOrNull() ?: return
+        startLiveStroke(next.startX, next.startY)
+        val dist = hypot(next.endX - next.startX, next.endY - next.startY)
+        if (dist >= 0.75f) {
+            latestX = next.endX
+            latestY = next.endY
+            hasPendingMove = true
+        }
+        if (next.upReceived) {
+            pendingUp = true
+            pointerDown = false
+            if (!strokeInFlight) {
+                pumpLiveStroke()
+            }
+        }
     }
 
     private fun startLiveStroke(x: Float, y: Float) {
@@ -284,19 +312,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                 private fun finishLift() {
                     if (gen != liveStrokeGen) return
                     liftInFlight = false
-                    val nextDown = pendingDownAfterLift
-                    val queuedUp = pendingDownAfterLiftUp
-                    pendingDownAfterLift = null
-                    pendingDownAfterLiftUp = false
-                    if (nextDown != null) {
-                        startLiveStroke(nextDown.first, nextDown.second)
-                        if (queuedUp) {
-                            pendingUp = true
-                            if (!strokeInFlight) {
-                                pumpLiveStroke()
-                            }
-                        }
-                    }
+                    drainNextPendingGesture()
                 }
 
                 override fun onCompleted(gestureDescription: GestureDescription?) = finishLift()
@@ -313,14 +329,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                 resetLiveStrokeState()
             } else {
                 liftInFlight = false
-                val nextDown = pendingDownAfterLift
-                val queuedUp = pendingDownAfterLiftUp
-                pendingDownAfterLift = null
-                pendingDownAfterLiftUp = false
-                if (nextDown != null) {
-                    startLiveStroke(nextDown.first, nextDown.second)
-                    if (queuedUp) pendingUp = true
-                }
+                drainNextPendingGesture()
             }
         }
     }
@@ -331,7 +340,11 @@ class GubCamAccessibilityService : AccessibilityService() {
         val dist = hypot(latestX - strokeEndX, latestY - strokeEndY)
         when {
             pendingUp -> {
-                val dur = if (dist >= 1.0f) 18L else 12L
+                val dur = when {
+                    dist >= 100f -> 60L
+                    dist >= 1.0f -> 20L
+                    else -> 12L
+                }
                 dispatchLiveContinuation(latestX, latestY, dur, willContinue = false)
             }
             hasPendingMove && dist >= 1.5f -> {
@@ -363,31 +376,30 @@ class GubCamAccessibilityService : AccessibilityService() {
 
         when (action) {
             0 -> { // Down
-                // Wait for any in-flight lift (ACTION_UP) to finish before starting a new stroke
-                // so fast double-taps never cancel the first tap's lift!
-                if (liftInFlight) {
+                // Queue rapid gestures behind any in-flight stroke or lift so fast double/triple
+                // taps and swipes never cancel or overwrite an earlier gesture.
+                if (liveStroke != null || liftInFlight || pendingGestures.isNotEmpty()) {
+                    if (liveStroke != null && !pendingUp && pendingGestures.isEmpty()) {
+                        pendingUp = true
+                        if (!strokeInFlight) {
+                            pumpLiveStroke()
+                        }
+                    }
+                    pendingGestures.lastOrNull()?.let { prev ->
+                        if (!prev.upReceived) {
+                            prev.upReceived = true
+                        }
+                    }
+                    if (pendingGestures.size >= MAX_PENDING_GESTURES) {
+                        pendingGestures.removeFirst()
+                    }
+                    pendingGestures.addLast(PendingGesture(startX = x, startY = y))
                     downNormX = nx
                     downNormY = ny
                     lastDownTimeMs = System.currentTimeMillis()
-                    pendingDownAfterLift = x to y
-                    pendingDownAfterLiftUp = false
                     pointerDown = true
                     edgeHoldMode = false
                     return
-                }
-                // Lift any lingering stroke before starting a new gesture.
-                if (liveStroke != null && !strokeInFlight) {
-                    dispatchLiveContinuation(strokeEndX, strokeEndY, 10L, willContinue = false)
-                    downNormX = nx
-                    downNormY = ny
-                    lastDownTimeMs = System.currentTimeMillis()
-                    pendingDownAfterLift = x to y
-                    pendingDownAfterLiftUp = false
-                    pointerDown = true
-                    edgeHoldMode = false
-                    return
-                } else {
-                    resetLiveStrokeState()
                 }
                 downNormX = nx
                 downNormY = ny
@@ -415,6 +427,14 @@ class GubCamAccessibilityService : AccessibilityService() {
                     }
                     return
                 }
+                if (pendingGestures.isNotEmpty()) {
+                    val tail = pendingGestures.last()
+                    if (!tail.upReceived) {
+                        tail.endX = x
+                        tail.endY = y
+                    }
+                    return
+                }
                 latestX = x
                 latestY = y
                 hasPendingMove = true
@@ -424,9 +444,13 @@ class GubCamAccessibilityService : AccessibilityService() {
                 }
             }
             1 -> { // Up
-                if (liftInFlight && pendingDownAfterLift != null) {
-                    pendingDownAfterLift = x to y
-                    pendingDownAfterLiftUp = true
+                if (pendingGestures.isNotEmpty()) {
+                    val tail = pendingGestures.last()
+                    if (!tail.upReceived) {
+                        tail.endX = x
+                        tail.endY = y
+                        tail.upReceived = true
+                    }
                     pointerDown = false
                     return
                 }
@@ -495,6 +519,10 @@ class GubCamAccessibilityService : AccessibilityService() {
                 }
             }
             3 -> { // Cancel
+                if (pendingGestures.isNotEmpty()) {
+                    pendingGestures.last().upReceived = true
+                    pointerDown = false
+                }
                 if (edgeHoldMode) {
                     resetLiveStrokeState()
                 } else if (liveStroke != null) {
@@ -502,7 +530,7 @@ class GubCamAccessibilityService : AccessibilityService() {
                     if (!strokeInFlight) {
                         pumpLiveStroke()
                     }
-                } else {
+                } else if (pendingGestures.isEmpty()) {
                     resetLiveStrokeState()
                 }
             }
